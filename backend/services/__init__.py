@@ -1,0 +1,39 @@
+"""
+Service layer (HLD §6.1, Stage 4).
+
+This package owns all business logic:
+  - Typed application error classes (ValidationError, NotFoundError,
+    ConflictError, AuthorizationError)
+  - MovieService    — paginated catalogue browse, genre list, movie detail
+  - RatingService   — create/update/delete rating, paginated rating history
+  - RecommendationService — user-based CF + cold-start fallback, item-based CF,
+                            XAI assembly (HLD §4.5, §6.5)
+
+Layer contract:
+  - No Cypher; no neo4j driver/session usage.
+  - All public methods accept an authenticated userId (from the token, never
+    from request data — HLD §5.3).
+  - GraphError subclasses propagate unchanged to the API layer (Stage 5 maps
+    them to SERVER_ERROR).
+  - Service raises typed application errors for business-rule violations.
+"""
+
+from services.errors import (
+    AuthorizationError,
+    ConflictError,
+    NotFoundError,
+    ServiceValidationError,
+)
+from services.movies import MovieService
+from services.ratings import RatingService
+from services.recommendations import RecommendationService
+
+__all__ = [
+    "AuthorizationError",
+    "ConflictError",
+    "NotFoundError",
+    "ServiceValidationError",
+    "MovieService",
+    "RatingService",
+    "RecommendationService",
+]
