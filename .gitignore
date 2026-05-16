@@ -26,6 +26,10 @@ __pycache__/
 *.pyo
 .venv/
 venv/
+**/venv_*test*/
+
+# Local agent settings
+.claude/settings.local.json
 
 # Prisma
 *.db
