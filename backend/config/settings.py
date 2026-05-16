@@ -47,6 +47,7 @@ INSTALLED_APPS: list[str] = [
     "rest_framework_simplejwt",
     # Local
     "graph.apps.GraphConfig",
+    "api.apps.ApiConfig",
 ]
 
 
@@ -99,9 +100,9 @@ REST_FRAMEWORK: dict = {
         "rest_framework.permissions.IsAuthenticated",
     ),
     "DEFAULT_PAGINATION_CLASS": None,
-    # Custom exception handler wired in Stage 5 (API layer).
-    # Placeholder so settings is valid now; Stage 5 will override this.
-    "EXCEPTION_HANDLER": "rest_framework.views.exception_handler",
+    # Single custom exception handler (HLD §6.3, Stage 5).
+    # Maps all typed service/graph errors to the §4.4 taxonomy envelope.
+    "EXCEPTION_HANDLER": "api.exception_handler.api_exception_handler",
 }
 
 

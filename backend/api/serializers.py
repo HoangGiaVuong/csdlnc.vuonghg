@@ -1,0 +1,218 @@
+"""
+DRF Serializers for request validation (HLD §6.2).
+
+All external inputs (body, query params, path-derived values) are validated
+at the API boundary via these serializers before any service method is called.
+Invalid inputs raise DRF ValidationError → 400 VALIDATION_ERROR via the
+exception handler.
+
+Serializers are plain serializers.Serializer (not ModelSerializer) because
+application data lives in Neo4j, not the ORM.  They validate and shape only —
+no database access, no business logic.
+
+Constraints enforced here (HLD §6.2):
+  - rating ∈ {0.5, 1.0, 1.5, … 5.0}  (half-step, 0.5 ≤ x ≤ 5.0)
+  - pagination: page ≥ 1, 1 ≤ limit ≤ 100 (HLD §4.2)
+  - auth credentials: username non-empty, password non-empty
+  - search/genre: optional strings, stripped of whitespace
+  - rec limit: 1 ≤ limit ≤ 100
+"""
+
+from __future__ import annotations
+
+from rest_framework import serializers
+
+
+# ---------------------------------------------------------------------------
+# Auth serializers
+# ---------------------------------------------------------------------------
+
+class RegisterSerializer(serializers.Serializer):
+    """Validates registration credentials (POST /api/v1/auth/register)."""
+
+    username = serializers.CharField(
+        min_length=1,
+        max_length=150,
+        trim_whitespace=True,
+    )
+    password = serializers.CharField(
+        min_length=8,
+        max_length=128,
+        write_only=True,
+    )
+
+
+class LoginSerializer(serializers.Serializer):
+    """Validates login credentials (POST /api/v1/auth/login)."""
+
+    username = serializers.CharField(min_length=1, max_length=150)
+    password = serializers.CharField(min_length=1, write_only=True)
+
+
+# ---------------------------------------------------------------------------
+# Movie / catalogue serializers
+# ---------------------------------------------------------------------------
+
+class MovieListQuerySerializer(serializers.Serializer):
+    """
+    Validates query params for GET /api/v1/movies.
+
+    All params are optional; defaults mirror HLD §4.2.
+    """
+
+    page = serializers.IntegerField(min_value=1, default=1)
+    limit = serializers.IntegerField(min_value=1, max_value=100, default=20)
+    q = serializers.CharField(
+        max_length=255,
+        required=False,
+        allow_blank=True,
+        trim_whitespace=True,
+    )
+    genre = serializers.CharField(
+        max_length=100,
+        required=False,
+        allow_blank=True,
+        trim_whitespace=True,
+    )
+
+
+class PaginationQuerySerializer(serializers.Serializer):
+    """
+    Validates pagination query params for list endpoints.
+    Reused for GET /api/v1/ratings.
+    """
+
+    page = serializers.IntegerField(min_value=1, default=1)
+    limit = serializers.IntegerField(min_value=1, max_value=100, default=20)
+
+
+# ---------------------------------------------------------------------------
+# Rating serializers
+# ---------------------------------------------------------------------------
+
+class RatingCreateSerializer(serializers.Serializer):
+    """
+    Validates body for POST /api/v1/ratings.
+
+    rating must be a half-step value in [0.5, 5.0] (HLD §6.2, §4.4).
+    movie_id must be a positive integer.
+    """
+
+    movie_id = serializers.IntegerField(min_value=1)
+    rating = serializers.FloatField(min_value=0.5, max_value=5.0)
+
+    def validate_rating(self, value: float) -> float:
+        """Enforce half-step alignment: rating * 2 must be a whole integer."""
+        doubled = value * 2
+        if abs(doubled - round(doubled)) > 1e-9:
+            raise serializers.ValidationError(
+                "Rating must be a multiple of 0.5 (e.g. 0.5, 1.0, 1.5, … 5.0)."
+            )
+        return value
+
+
+class RatingUpdateSerializer(serializers.Serializer):
+    """
+    Validates body for PUT /api/v1/ratings/{movieId}.
+
+    Only the rating value is updated; movie_id comes from the URL path.
+    """
+
+    rating = serializers.FloatField(min_value=0.5, max_value=5.0)
+
+    def validate_rating(self, value: float) -> float:
+        """Enforce half-step alignment."""
+        doubled = value * 2
+        if abs(doubled - round(doubled)) > 1e-9:
+            raise serializers.ValidationError(
+                "Rating must be a multiple of 0.5 (e.g. 0.5, 1.0, 1.5, … 5.0)."
+            )
+        return value
+
+
+# ---------------------------------------------------------------------------
+# Recommendation serializers
+# ---------------------------------------------------------------------------
+
+class RecQuerySerializer(serializers.Serializer):
+    """
+    Validates query params for GET /api/v1/recommendations/user-based
+    and GET /api/v1/recommendations/item-based.
+    """
+
+    limit = serializers.IntegerField(min_value=1, max_value=100, default=20)
+
+
+# ---------------------------------------------------------------------------
+# Response output serializers (shaping service output for the envelope)
+# ---------------------------------------------------------------------------
+
+class GenomeTagSerializer(serializers.Serializer):
+    """Shapes a single genome tag dict from the service layer."""
+
+    tagId = serializers.IntegerField()
+    tag = serializers.CharField()
+    relevance = serializers.FloatField()
+
+
+class MovieListItemSerializer(serializers.Serializer):
+    """Shapes a single movie row from MovieService.list_movies."""
+
+    movieId = serializers.IntegerField()
+    title = serializers.CharField()
+    year = serializers.IntegerField(allow_null=True)
+    genres = serializers.ListField(child=serializers.CharField())
+    avgRating = serializers.FloatField(allow_null=True)
+    ratingCount = serializers.IntegerField()
+
+
+class MovieDetailSerializer(serializers.Serializer):
+    """Shapes the full movie detail dict from MovieService.get_movie."""
+
+    movieId = serializers.IntegerField()
+    title = serializers.CharField()
+    year = serializers.IntegerField(allow_null=True)
+    genres = serializers.ListField(child=serializers.CharField())
+    avgRating = serializers.FloatField(allow_null=True)
+    ratingCount = serializers.IntegerField()
+    topGenomeTags = GenomeTagSerializer(many=True)
+    userRating = serializers.FloatField(allow_null=True)
+
+
+class RatingHistoryItemSerializer(serializers.Serializer):
+    """Shapes a single rating history row from RatingService.get_rating_history."""
+
+    movieId = serializers.IntegerField()
+    title = serializers.CharField()
+    year = serializers.IntegerField(allow_null=True)
+    rating = serializers.FloatField()
+    timestamp = serializers.IntegerField()
+
+
+class ExplanationSerializer(serializers.Serializer):
+    """Shapes the §4.5 XAI explanation object."""
+
+    recType = serializers.CharField()
+    neighbourCount = serializers.IntegerField(allow_null=True)
+    sourceMovie = serializers.DictField(allow_null=True)
+    similaritySignal = serializers.CharField()
+    similarityScore = serializers.FloatField(allow_null=True)
+    supportingRatingThreshold = serializers.FloatField(allow_null=True)
+
+
+class RecommendedMovieSerializer(serializers.Serializer):
+    """Shapes a single recommended movie including the §4.5 XAI explanation."""
+
+    movieId = serializers.IntegerField()
+    title = serializers.CharField()
+    year = serializers.IntegerField(allow_null=True)
+    explanation = ExplanationSerializer()
+
+
+class MetaSerializer(serializers.Serializer):
+    """Shapes the §4.2 pagination meta object."""
+
+    page = serializers.IntegerField()
+    limit = serializers.IntegerField()
+    total = serializers.IntegerField()
+    totalPages = serializers.IntegerField()
