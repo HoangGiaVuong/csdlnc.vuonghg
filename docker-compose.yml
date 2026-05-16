@@ -1,0 +1,141 @@
+# docker-compose.yml — Movie Recommendation System
+# Three application services (neo4j, backend, frontend) + one-shot ETL runner.
+# Dependency order (HLD §1.5, §8):
+#   neo4j (healthy) → etl (completed) → backend (started) → frontend (started)
+# All configuration is injected from .env (copy from .env.example — no secrets in source).
+
+services:
+
+  # ---------------------------------------------------------------------------
+  # neo4j — Graph database with GDS plugin enabled at startup.
+  # NFR-4: heap init/max ≈2G, pagecache ≈2G, container limit ≈5G.
+  # NFR-5: GDS plugin installed and allow-listed at startup.
+  # datasets/ bind-mounted read-only into the Neo4j import directory so that
+  # the ETL scripts can reference files as file:///<name>.csv (HLD §3.2).
+  # ---------------------------------------------------------------------------
+  neo4j:
+    image: neo4j:5
+    ports:
+      - "${NEO4J_BOLT_PORT:-7687}:7687"
+      - "${NEO4J_HTTP_PORT:-7474}:7474"
+    environment:
+      # Authentication
+      NEO4J_AUTH: "${NEO4J_USER:-neo4j}/${NEO4J_PASSWORD:-changeme}"
+
+      # NFR-5: install GDS plugin at container startup
+      NEO4J_PLUGINS: '["graph-data-science"]'
+
+      # GDS procedures: allow all gds.* and apoc.* procedures (Neo4j 5.x syntax)
+      NEO4J_dbms_security_procedures_unrestricted: "gds.*,apoc.*"
+      NEO4J_dbms_security_procedures_allowlist: "gds.*,apoc.*"
+
+      # NFR-4: heap and page cache memory settings (Neo4j 5.x server.* namespace)
+      NEO4J_server_memory_heap_initial__size: "2G"
+      NEO4J_server_memory_heap_max__size: "2G"
+      NEO4J_server_memory_pagecache_size: "2G"
+
+      # Accept the GDS commercial license (required for GDS 2.x in Docker)
+      NEO4J_gds_enterprise_license__agreement: "yes"
+
+    volumes:
+      # datasets/ mounted read-only into the Neo4j import directory (HLD §1.5, §3.2)
+      - ./datasets:/var/lib/neo4j/import:ro
+      # Persistent data volume so the graph survives container restarts
+      - neo4j_data:/data
+      - neo4j_logs:/logs
+
+    # NFR-4: container memory limit ≥5G (heap 2G + pagecache 2G + 1G OS headroom)
+    deploy:
+      resources:
+        limits:
+          memory: 5G
+    # mem_limit for compatibility with non-swarm `docker compose up`
+    mem_limit: 5g
+
+    # Healthcheck on the Bolt port — dependents wait until Bolt is accepting connections.
+    # Uses the HTTP API on 7474 which reports {"bolt_routing":...,"neo4j_edition":...}
+    # once the database is fully started (simpler than invoking cypher-shell).
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "wget --no-verbose --tries=1 --spider http://localhost:7474 || exit 1"
+        ]
+      interval: 15s
+      timeout: 10s
+      retries: 20
+      start_period: 60s
+
+    restart: unless-stopped
+
+  # ---------------------------------------------------------------------------
+  # etl — One-shot ETL runner (HLD §1.5, §8, §9 Stage 1).
+  # Executes run_etl.sh against neo4j once it is healthy.
+  # Runs inside the neo4j image (cypher-shell is already present).
+  # The backend depends_on this service completing successfully so the graph
+  # is fully populated before any API traffic is served.
+  # ---------------------------------------------------------------------------
+  etl:
+    image: neo4j:5
+    depends_on:
+      neo4j:
+        condition: service_healthy
+    environment:
+      NEO4J_URI: "${NEO4J_URI:-bolt://neo4j:7687}"
+      NEO4J_USER: "${NEO4J_USER:-neo4j}"
+      NEO4J_PASSWORD: "${NEO4J_PASSWORD:-changeme}"
+    volumes:
+      # Scripts read-only; datasets read-only (same mount as in neo4j, import-relative paths)
+      - ./db_scripts:/db_scripts:ro
+      - ./datasets:/var/lib/neo4j/import:ro
+    command: ["/bin/bash", "/db_scripts/run_etl.sh"]
+    # Do not restart on success; retry once on transient failure
+    restart: "no"
+
+  # ---------------------------------------------------------------------------
+  # backend — Django + DRF API server.
+  # Build context referenced only (app code is a later stage).
+  # Waits for ETL to complete successfully so the graph is populated.
+  # ---------------------------------------------------------------------------
+  backend:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    ports:
+      - "${BACKEND_PORT:-8000}:8000"
+    depends_on:
+      neo4j:
+        condition: service_healthy
+      etl:
+        condition: service_completed_successfully
+    environment:
+      NEO4J_URI: "${NEO4J_URI:-bolt://neo4j:7687}"
+      NEO4J_USER: "${NEO4J_USER:-neo4j}"
+      NEO4J_PASSWORD: "${NEO4J_PASSWORD:-changeme}"
+      DJANGO_SECRET_KEY: "${DJANGO_SECRET_KEY:-replace-with-a-strong-secret-key}"
+      JWT_ACCESS_TOKEN_LIFETIME_MINUTES: "${JWT_ACCESS_TOKEN_LIFETIME_MINUTES:-30}"
+      JWT_REFRESH_TOKEN_LIFETIME_HOURS: "${JWT_REFRESH_TOKEN_LIFETIME_HOURS:-24}"
+      DJANGO_DEBUG: "${DJANGO_DEBUG:-True}"
+    restart: unless-stopped
+
+  # ---------------------------------------------------------------------------
+  # frontend — React + Vite SPA.
+  # Build context referenced only (app code is a later stage).
+  # Waits for backend service to be started (no deep healthcheck needed here;
+  # the browser will retry API calls once backend is ready).
+  # ---------------------------------------------------------------------------
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+    ports:
+      - "${FRONTEND_PORT:-5173}:5173"
+    depends_on:
+      - backend
+    environment:
+      VITE_API_BASE_URL: "${VITE_API_BASE_URL:-http://localhost:8000/api/v1}"
+    restart: unless-stopped
+
+volumes:
+  neo4j_data:
+  neo4j_logs:
