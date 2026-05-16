@@ -1,0 +1,47 @@
+# Dependencies
+node_modules/
+
+# Build output
+dist/
+build/
+
+# Environment
+.env
+.env.local
+.env.*.local
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+
+# Prisma
+*.db
+*.db-journal
+
+# Test
+coverage/
+test-results/
+playwright-report/
+
+# Session state
+session_state.md
+attempt_log.md
+event_queue.jsonl
+.current_agent
+
+# Windows alternate-data-stream artefacts
+*:Zone.Identifier
+
+# Large MovieLens dataset files (provisioned out-of-band, not version controlled)
+datasets/*.csv

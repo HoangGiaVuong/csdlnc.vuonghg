@@ -1,0 +1,34 @@
+I want to develop a simple personal finance tracking app with a minimal set of core features.
+Support only web app. No mobile plan yet. Using the following tech stack:
+
+**Backend**
+
+* **Runtime:** Node.js
+* **Framework:** Express
+* **ORM:** Prisma
+* **Database:** SQLite
+* **Auth:** JWT (jsonwebtoken + bcrypt)
+* **Validation:** Zod
+
+**Frontend**
+
+* **Framework:** React (Vite)
+* **Styling:** Tailwind CSS
+* **Routing:** React Router
+* **API client:** Axios
+* **State:** React Context (no external state library – keeps it simple)
+
+**Testing**
+
+* **Backend:** Vitest + Supertest
+* **Frontend:** Vitest + React Testing Library
+* **E2E:** Playwright
+
+**Tooling**
+
+* **Monorepo layout:** /backend and /frontend as siblings under the project root
+* **Package manager:** npm
+* **Linting:** ESLint (shared config)
+
+Keep the backend simple and quick to implement. Do not plan for complex features or designs.
+Design slick, modern, user-friendly frontend following best practices frontend design. Include dark and light theme.
