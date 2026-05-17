@@ -22,7 +22,7 @@
 // (toInteger returns null on failure; filtered by WHERE guard).
 // ============================================================
 
-LOAD CSV WITH HEADERS FROM 'file:///movie.csv' AS row
+LOAD CSV WITH HEADERS FROM 'file:///movie_clean.csv' AS row
 WITH row
 WHERE row.movieId IS NOT NULL AND row.movieId <> ''
 WITH

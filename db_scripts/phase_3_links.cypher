@@ -16,7 +16,7 @@
 // Small file: loaded in a single transaction.
 // ============================================================
 
-LOAD CSV WITH HEADERS FROM 'file:///link.csv' AS row
+LOAD CSV WITH HEADERS FROM 'file:///link_clean.csv' AS row
 WITH row
 WHERE row.movieId IS NOT NULL AND row.movieId <> ''
 WITH row,

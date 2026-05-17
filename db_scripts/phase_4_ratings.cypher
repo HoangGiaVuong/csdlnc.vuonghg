@@ -29,7 +29,7 @@
 // the batched call body via WHERE guards.
 // ============================================================
 
-LOAD CSV WITH HEADERS FROM 'file:///rating.csv' AS row
+LOAD CSV WITH HEADERS FROM 'file:///rating_clean.csv' AS row
 CALL {
   WITH row
   WITH row,

@@ -102,6 +102,139 @@ echo "============================================================"
 run_phase "Phase 0 — Schema (constraints + indexes)" \
   "${SCRIPT_DIR}/phase_0_schema.cypher"
 
+# ---------------------------------------------------------------------------
+# CSV sanitisation — RFC-4180 re-encoding of ALL source CSVs
+# ---------------------------------------------------------------------------
+# Neo4j 5 operates in strict RFC-4180 mode (legacy_quote_escaping=false).
+# Any source CSV with non-RFC-4180 quoting (backslash-escaped quotes,
+# embedded quotes/commas in free-text columns like movie titles and tags)
+# is rejected by the server parser with a fatal error.
+#
+# Tool choice: Python 3 csv module — a correct RFC-4180 state machine.
+#   csv.reader  (lenient dialect) reads each source CSV without aborting
+#     on malformed quoting (backslash-escapes, odd embedded quotes).
+#   csv.writer(quoting=QUOTE_MINIMAL) re-encodes every row to strict
+#     RFC-4180: fields are quoted only when they contain a delimiter,
+#     quote character, or newline; double-quote is used for escaping.
+#
+# Design decisions:
+#   - Source *.csv files are NEVER modified (read-only logically).
+#   - *_clean.csv siblings are written atomically via a *.tmp rename
+#     (os.replace) so a partial write never leaves a corrupt clean file.
+#   - Streaming: csv.reader/writer iterate row-by-row — no file is
+#     read into memory. Safe for rating.csv (~690 MB) and
+#     genome_scores.csv (~214 MB).
+#   - Idempotent: re-running regenerates identical *_clean.csv files
+#     from the unmodified originals. Safe to re-run from Phase 0.
+#   - A row is skipped only if it is completely empty (len==0); this
+#     preserves all valid data including rows with fewer columns than
+#     expected (defensive, not strict).
+#   - Per-file progress lines and a final summary are echoed.
+#   - Any exception prints "ERROR:" to stderr and exits non-zero so
+#     this script aborts with a clear identifiable step.
+#
+# Files processed (all six source CSVs, before any data phase):
+#   movie.csv          → movie_clean.csv
+#   genome_tags.csv    → genome_tags_clean.csv
+#   link.csv           → link_clean.csv
+#   rating.csv         → rating_clean.csv
+#   tag.csv            → tag_clean.csv
+#   genome_scores.csv  → genome_scores_clean.csv
+# ---------------------------------------------------------------------------
+IMPORT_DIR="/var/lib/neo4j/import"
+
+echo ""
+echo "=========================================="
+echo "  CSV sanitisation — RFC-4180 re-encoding (all source CSVs)"
+echo "  Import dir: ${IMPORT_DIR}"
+echo "=========================================="
+
+# Verify every source CSV is present before starting Python.
+for _src in movie.csv genome_tags.csv link.csv rating.csv tag.csv genome_scores.csv; do
+  if [ ! -f "${IMPORT_DIR}/${_src}" ]; then
+    echo "ERROR: ${IMPORT_DIR}/${_src} not found. Ensure datasets/ is mounted." >&2
+    exit 1
+  fi
+done
+
+# Ensure python3 is available (one-time install; guarded for idempotency).
+if ! command -v python3 >/dev/null 2>&1; then
+  echo "  python3 not found — installing via apt (this runs once per container)."
+  if ! apt-get update -qq && apt-get install -y -qq python3; then
+    echo "ERROR: Failed to install python3 via apt. Cannot sanitise CSVs." >&2
+    exit 1
+  fi
+fi
+
+python3 - <<'PY'
+import csv
+import os
+import sys
+
+IMPORT_DIR = "/var/lib/neo4j/import"
+
+# List of (source_filename, dest_filename) pairs.
+# All six source CSVs are re-encoded; tag_clean.csv was previously the only
+# one — this generalises the sanitiser uniformly across all files.
+FILES = [
+    ("movie.csv",         "movie_clean.csv"),
+    ("genome_tags.csv",   "genome_tags_clean.csv"),
+    ("link.csv",          "link_clean.csv"),
+    ("rating.csv",        "rating_clean.csv"),
+    ("tag.csv",           "tag_clean.csv"),
+    ("genome_scores.csv", "genome_scores_clean.csv"),
+]
+
+total_rows = 0
+total_skipped = 0
+
+for src_name, dst_name in FILES:
+    src = os.path.join(IMPORT_DIR, src_name)
+    dst = os.path.join(IMPORT_DIR, dst_name)
+    tmp = dst + ".tmp"
+
+    rows_written = 0
+    skipped = 0
+
+    try:
+        with open(src, encoding="utf-8", newline="") as fin, \
+             open(tmp, "w", encoding="utf-8", newline="") as fout:
+
+            reader = csv.reader(fin)          # lenient — does not abort on odd quoting
+            writer = csv.writer(fout, quoting=csv.QUOTE_MINIMAL)
+
+            for row in reader:
+                # Skip only completely empty rows (e.g. trailing newlines).
+                if len(row) == 0:
+                    skipped += 1
+                    continue
+                writer.writerow(row)
+                rows_written += 1
+
+        os.replace(tmp, dst)   # atomic swap — dst is fully written or absent
+        print(f"  {src_name} -> {dst_name}: {rows_written} rows written, {skipped} empty rows skipped.")
+        total_rows += rows_written
+        total_skipped += skipped
+
+    except Exception as exc:
+        # Clean up partial temp file before aborting.
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        print(f"ERROR: sanitiser failed on {src_name}: {exc}", file=sys.stderr)
+        sys.exit(1)
+
+print(f"  Sanitisation complete: {total_rows} total rows written, {total_skipped} empty rows skipped across {len(FILES)} files.")
+PY
+
+if [ $? -ne 0 ]; then
+  echo "ERROR: CSV sanitisation failed. Aborting ETL pipeline." >&2
+  exit 1
+fi
+
+echo "  All clean CSVs ready."
+
 run_phase "Phase 1 — Movie nodes + Genre nodes + HAS_GENRE edges" \
   "${SCRIPT_DIR}/phase_1_movies.cypher"
 

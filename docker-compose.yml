@@ -34,6 +34,11 @@ services:
       NEO4J_server_memory_heap_max__size: "2G"
       NEO4J_server_memory_pagecache_size: "2G"
 
+      # ETL fix: disable legacy backslash quote escaping so LOAD CSV uses strict RFC-4180.
+      # Neo4j 5 key: db.import.csv.legacy_quote_escaping
+      # Encoding: NEO4J_ prefix, dots→_, underscores doubled → NEO4J_db_import_csv_legacy__quote__escaping
+      NEO4J_db_import_csv_legacy__quote__escaping: "false"
+
     volumes:
       # datasets/ mounted read-write into the Neo4j import directory (HLD §1.5, §3.2)
       # (:ro removed — Neo4j entrypoint runs chown over this directory at startup;
@@ -75,7 +80,9 @@ services:
   # is fully populated before any API traffic is served.
   # ---------------------------------------------------------------------------
   etl:
-    image: neo4j:5
+    build:
+      context: .
+      dockerfile: db_scripts/Dockerfile.etl
     depends_on:
       neo4j:
         condition: service_healthy
@@ -89,6 +96,7 @@ services:
       - ./db_scripts:/db_scripts:ro
       - ./datasets:/var/lib/neo4j/import
     command: ["/bin/bash", "/db_scripts/run_etl.sh"]
+    user: root
     # Do not restart on success; retry once on transient failure
     restart: "no"
 

@@ -30,7 +30,7 @@
 // skipped silently (WHERE + MATCH guards).
 // ============================================================
 
-LOAD CSV WITH HEADERS FROM 'file:///genome_scores.csv' AS row
+LOAD CSV WITH HEADERS FROM 'file:///genome_scores_clean.csv' AS row
 CALL {
   WITH row
   WITH row,

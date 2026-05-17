@@ -32,7 +32,7 @@
 // Rows failing coercion (null uid/mid) are skipped via WHERE guards.
 // ============================================================
 
-LOAD CSV WITH HEADERS FROM 'file:///tag.csv' AS row
+LOAD CSV WITH HEADERS FROM 'file:///tag_clean.csv' AS row
 CALL {
   WITH row
   WITH row,

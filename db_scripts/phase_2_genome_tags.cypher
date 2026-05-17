@@ -13,7 +13,7 @@
 // Small file: loaded in a single transaction.
 // ============================================================
 
-LOAD CSV WITH HEADERS FROM 'file:///genome_tags.csv' AS row
+LOAD CSV WITH HEADERS FROM 'file:///genome_tags_clean.csv' AS row
 WITH row
 WHERE row.tagId IS NOT NULL AND row.tagId <> ''
 WITH row,
