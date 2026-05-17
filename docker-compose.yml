@@ -34,12 +34,11 @@ services:
       NEO4J_server_memory_heap_max__size: "2G"
       NEO4J_server_memory_pagecache_size: "2G"
 
-      # Accept the GDS commercial license (required for GDS 2.x in Docker)
-      NEO4J_gds_enterprise_license__agreement: "yes"
-
     volumes:
-      # datasets/ mounted read-only into the Neo4j import directory (HLD §1.5, §3.2)
-      - ./datasets:/var/lib/neo4j/import:ro
+      # datasets/ mounted read-write into the Neo4j import directory (HLD §1.5, §3.2)
+      # (:ro removed — Neo4j entrypoint runs chown over this directory at startup;
+      #  a read-only mount causes chown to fail with EROFS and the container to abort.)
+      - ./datasets:/var/lib/neo4j/import
       # Persistent data volume so the graph survives container restarts
       - neo4j_data:/data
       - neo4j_logs:/logs
@@ -64,7 +63,7 @@ services:
       interval: 15s
       timeout: 10s
       retries: 20
-      start_period: 60s
+      start_period: 120s
 
     restart: unless-stopped
 
@@ -85,9 +84,10 @@ services:
       NEO4J_USER: "${NEO4J_USER:-neo4j}"
       NEO4J_PASSWORD: "${NEO4J_PASSWORD:-changeme}"
     volumes:
-      # Scripts read-only; datasets read-only (same mount as in neo4j, import-relative paths)
+      # Scripts read-only; datasets read-write (same mount as in neo4j, import-relative paths)
+      # (:ro removed from datasets — neo4j:5 image entrypoint chown requires write permission)
       - ./db_scripts:/db_scripts:ro
-      - ./datasets:/var/lib/neo4j/import:ro
+      - ./datasets:/var/lib/neo4j/import
     command: ["/bin/bash", "/db_scripts/run_etl.sh"]
     # Do not restart on success; retry once on transient failure
     restart: "no"
