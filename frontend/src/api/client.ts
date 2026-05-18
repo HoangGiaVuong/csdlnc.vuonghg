@@ -41,10 +41,15 @@ const STORAGE_KEY_ACCESS = 'auth_access_token';
 const STORAGE_KEY_REFRESH = 'auth_refresh_token';
 const STORAGE_KEY_USER_ID = 'auth_user_id';
 
+// ─── API base URL — with safe fallback (defense-in-depth: build arg is primary fix) ───
+
+const API_BASE: string =
+  import.meta.env.VITE_API_BASE_URL || 'http://localhost:8000/api/v1';
+
 // ─── Instance ─────────────────────────────────────────────────────────────────
 
 export const apiClient = axios.create({
-  baseURL: import.meta.env.VITE_API_BASE_URL,
+  baseURL: API_BASE,
   headers: {
     'Content-Type': 'application/json',
   },
@@ -144,7 +149,7 @@ apiClient.interceptors.response.use(
       try {
         // POST /api/v1/auth/refresh/ — backend confirmed path (backend/api/urls.py)
         const refreshResponse = await axios.post<{ access: string }>(
-          `${import.meta.env.VITE_API_BASE_URL}/auth/refresh/`,
+          `${API_BASE}/auth/refresh/`,
           { refresh: storedRefresh },
           { headers: { 'Content-Type': 'application/json' } },
         );

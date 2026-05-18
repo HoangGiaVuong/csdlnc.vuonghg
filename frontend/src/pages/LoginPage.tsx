@@ -1,42 +1,34 @@
 /**
- * LoginPage — Stage 7 implementation (HLD §7.7, §7.1, §5, §4.1).
+ * LoginPage — passwordless username-only login (HLD §5.1, §7.2, §7.7).
  *
- * Dark-themed centered card, single-column controlled form.
- * Validates on submit (required fields), shows inline field errors.
- * On success: stores tokens via AuthContext.login(), then navigates to the
- *   intended path preserved in location.state.from (§7.3) or /movies.
- * On 401 AUTHENTICATION_ERROR: form-level banner.
- * On 400 VALIDATION_ERROR: inline field errors when details present,
- *   otherwise form-level banner.
- * Post-register: when redirected from RegisterPage, shows a success notice.
+ * Dev/demo caveat: this is NOT authenticated identity verification. Any username is
+ * accepted; a new account is created automatically on first use (NFR-6).
+ *
+ * Single centered card, ONE username field, NO password field.
+ * Client-side validation: trim; non-empty; ≤64 chars; ^[A-Za-z0-9._-]+$.
+ * On success: stores tokens via AuthContext.login() then navigates to
+ *   intended path (location.state.from) or /movies.
+ * On 400 VALIDATION_ERROR: inline field error below the username input.
+ * No 401/409 case — login is passwordless and idempotent.
  *
  * API: POST /api/v1/auth/login/
- * Request body: { username: string, password: string }
- * Success (200): { data: { access: string, refresh: string, userId: number } }
+ * Request body: { username: string }
+ * Success (200): { data: { access: string, refresh: string, userId: number, username: string } }
  */
 
 import { useState } from 'react';
-import { Link, useLocation, useNavigate } from 'react-router-dom';
+import { useLocation, useNavigate } from 'react-router-dom';
 import { ApiRequestError, apiClient } from '../api/client';
 import { useAuth } from '../contexts/auth';
 import { cn } from '../lib/utils';
 
 // ─── Types ────────────────────────────────────────────────────────────────────
 
-interface LoginFormFields {
-  username: string;
-  password: string;
-}
-
-interface LoginFieldErrors {
-  username: string;
-  password: string;
-}
-
 interface LoginSuccessData {
   access: string;
   refresh: string;
   userId: number;
+  username: string;
 }
 
 interface LoginSuccessEnvelope {
@@ -45,9 +37,26 @@ interface LoginSuccessEnvelope {
 
 interface LoginLocationState {
   from?: string;
-  registered?: boolean;
-  username?: string;
 }
+
+// ─── Validation ───────────────────────────────────────────────────────────────
+
+const USERNAME_REGEX = /^[A-Za-z0-9._-]+$/;
+const USERNAME_MAX_LENGTH = 64;
+
+const validateUsername = (raw: string): string => {
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    return 'Username is required.';
+  }
+  if (trimmed.length > USERNAME_MAX_LENGTH) {
+    return `Username must be ${USERNAME_MAX_LENGTH} characters or fewer.`;
+  }
+  if (!USERNAME_REGEX.test(trimmed)) {
+    return 'Username may only contain letters, numbers, dots, underscores, and hyphens.';
+  }
+  return '';
+};
 
 // ─── Component ───────────────────────────────────────────────────────────────
 
@@ -58,38 +67,16 @@ const LoginPage = () => {
 
   const locationState = location.state as LoginLocationState | null;
   const intendedPath = locationState?.from ?? '/movies';
-  const justRegistered = locationState?.registered === true;
-  const registeredUsername = locationState?.username ?? '';
 
-  const [fields, setFields] = useState<LoginFormFields>({
-    username: registeredUsername,
-    password: '',
-  });
-  const [fieldErrors, setFieldErrors] = useState<LoginFieldErrors>({ username: '', password: '' });
-  const [formError, setFormError] = useState<string>('');
+  const [username, setUsername] = useState('');
+  const [usernameError, setUsernameError] = useState('');
+  const [formError, setFormError] = useState('');
   const [isSubmitting, setIsSubmitting] = useState(false);
 
-  const validate = (): boolean => {
-    const errors: LoginFieldErrors = { username: '', password: '' };
-    let valid = true;
-
-    if (!fields.username.trim()) {
-      errors.username = 'Username is required.';
-      valid = false;
-    }
-    if (!fields.password) {
-      errors.password = 'Password is required.';
-      valid = false;
-    }
-
-    setFieldErrors(errors);
-    return valid;
-  };
-
-  const handleChange = (field: keyof LoginFormFields) => (e: React.ChangeEvent<HTMLInputElement>): void => {
-    setFields((prev) => ({ ...prev, [field]: e.target.value }));
-    if (fieldErrors[field]) {
-      setFieldErrors((prev) => ({ ...prev, [field]: '' }));
+  const handleChange = (e: React.ChangeEvent<HTMLInputElement>): void => {
+    setUsername(e.target.value);
+    if (usernameError) {
+      setUsernameError('');
     }
     if (formError) {
       setFormError('');
@@ -99,34 +86,36 @@ const LoginPage = () => {
   const handleSubmit = async (e: React.FormEvent<HTMLFormElement>): Promise<void> => {
     e.preventDefault();
 
-    if (!validate()) return;
+    const validationMsg = validateUsername(username);
+    if (validationMsg) {
+      setUsernameError(validationMsg);
+      return;
+    }
 
+    setUsernameError('');
     setFormError('');
     setIsSubmitting(true);
 
     try {
       const response = await apiClient.post<LoginSuccessEnvelope>('/auth/login/', {
-        username: fields.username.trim(),
-        password: fields.password,
+        username: username.trim(),
       });
 
       const { access, refresh, userId } = response.data.data;
 
-      // Store tokens in AuthContext (+ localStorage mirror via auth.tsx)
+      // Store tokens in AuthContext (+ localStorage mirror via auth.tsx).
+      // AuthContext.login expects (tokens: AuthTokens, userId: number)
+      // where AuthTokens = { accessToken: string; refreshToken: string }.
       login({ accessToken: access, refreshToken: refresh }, userId);
 
-      // Navigate to the preserved intended path or default landing
       navigate(intendedPath, { replace: true });
     } catch (err) {
       if (err instanceof ApiRequestError) {
-        if (err.code === 'AUTHENTICATION_ERROR') {
-          setFormError(err.message);
-        } else if (err.code === 'VALIDATION_ERROR') {
-          if (err.details) {
-            setFieldErrors({
-              username: err.details.username?.[0] ?? '',
-              password: err.details.password?.[0] ?? '',
-            });
+        if (err.code === 'VALIDATION_ERROR') {
+          // Backend field-level detail for username
+          const usernameDetail = err.details?.username?.[0];
+          if (usernameDetail) {
+            setUsernameError(usernameDetail);
           } else {
             setFormError(err.message);
           }
@@ -145,19 +134,12 @@ const LoginPage = () => {
     <div className="flex min-h-screen flex-col items-center justify-center bg-slate-950 px-4">
       <div className="w-full max-w-md rounded-lg border border-slate-700 bg-slate-900 p-8 shadow-md">
         <h1 className="mb-1 text-2xl font-semibold text-slate-100">Sign in</h1>
-        <p className="mb-6 text-sm text-slate-400">Enter your credentials to continue.</p>
+        <p className="mb-2 text-sm text-slate-400">Enter your username to continue.</p>
+        <p className="mb-6 text-xs text-slate-500">
+          Dev/demo mode — no password required. A new account is created automatically on first use.
+        </p>
 
-        {/* Post-registration success notice */}
-        {justRegistered && (
-          <div
-            role="status"
-            className="mb-5 rounded-md border border-emerald-500/40 bg-emerald-500/10 px-4 py-3 text-sm text-emerald-400"
-          >
-            Account created successfully. Please sign in.
-          </div>
-        )}
-
-        {/* Form-level error banner */}
+        {/* Form-level error banner (non-validation API errors) */}
         {formError && (
           <div
             role="alert"
@@ -177,57 +159,26 @@ const LoginPage = () => {
               id="login-username"
               type="text"
               autoComplete="username"
-              value={fields.username}
-              onChange={handleChange('username')}
+              autoFocus
+              value={username}
+              onChange={handleChange}
               disabled={isSubmitting}
               className={cn(
                 'rounded-md border bg-slate-800 px-3 py-2 text-sm text-slate-100',
                 'placeholder:text-slate-500',
                 'focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 focus-visible:ring-offset-2 focus-visible:ring-offset-slate-900',
                 'disabled:cursor-not-allowed disabled:opacity-50',
-                fieldErrors.username
+                usernameError
                   ? 'border-rose-500'
                   : 'border-slate-700 hover:border-slate-600',
               )}
               placeholder="your-username"
-              aria-invalid={Boolean(fieldErrors.username)}
-              aria-describedby={fieldErrors.username ? 'login-username-error' : undefined}
+              aria-invalid={Boolean(usernameError)}
+              aria-describedby={usernameError ? 'login-username-error' : undefined}
             />
-            {fieldErrors.username && (
-              <p id="login-username-error" className="text-xs text-rose-500">
-                {fieldErrors.username}
-              </p>
-            )}
-          </div>
-
-          {/* Password field */}
-          <div className="flex flex-col gap-1">
-            <label htmlFor="login-password" className="text-sm font-medium text-slate-300">
-              Password
-            </label>
-            <input
-              id="login-password"
-              type="password"
-              autoComplete="current-password"
-              value={fields.password}
-              onChange={handleChange('password')}
-              disabled={isSubmitting}
-              className={cn(
-                'rounded-md border bg-slate-800 px-3 py-2 text-sm text-slate-100',
-                'placeholder:text-slate-500',
-                'focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 focus-visible:ring-offset-2 focus-visible:ring-offset-slate-900',
-                'disabled:cursor-not-allowed disabled:opacity-50',
-                fieldErrors.password
-                  ? 'border-rose-500'
-                  : 'border-slate-700 hover:border-slate-600',
-              )}
-              placeholder="••••••••"
-              aria-invalid={Boolean(fieldErrors.password)}
-              aria-describedby={fieldErrors.password ? 'login-password-error' : undefined}
-            />
-            {fieldErrors.password && (
-              <p id="login-password-error" className="text-xs text-rose-500">
-                {fieldErrors.password}
+            {usernameError && (
+              <p id="login-username-error" role="alert" className="text-xs text-rose-500">
+                {usernameError}
               </p>
             )}
           </div>
@@ -254,16 +205,6 @@ const LoginPage = () => {
             )}
           </button>
         </form>
-
-        <p className="mt-6 text-center text-sm text-slate-400">
-          No account?{' '}
-          <Link
-            to="/register"
-            className="text-indigo-400 hover:text-indigo-300 focus-visible:rounded focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500"
-          >
-            Register
-          </Link>
-        </p>
       </div>
     </div>
   );
