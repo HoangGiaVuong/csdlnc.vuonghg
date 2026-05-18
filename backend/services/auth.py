@@ -1,70 +1,66 @@
 """
-AuthService — registration and authentication business logic (HLD §6.1, §5.1).
+AuthService — passwordless username-only auth business logic (HLD §5.1, §6.1).
 
 Owns the following auth business rules:
-  - Hash the password with Django's make_password before storing.
-  - Verify a supplied password with check_password against the stored hash.
-  - Map GraphDuplicateUsernameError → ConflictError (409).
-  - Map missing user or wrong password → AuthenticationError (401), always
-    with the same generic message so username enumeration is impossible.
-  - Return the userId for token issuance by the caller (API layer or seed).
+  - Validate the username per HLD §5.1 rule (trim; non-empty; 1–64 chars;
+    charset [A-Za-z0-9._-]).  Failure → ServiceValidationError (→ 400).
+  - Call UserIdentityRepository.get_or_create_by_username — idempotent,
+    returns userId.  Unknown username is auto-provisioned, not rejected.
+  - Return userId and username for token issuance by the API layer.
 
-No HTTP, no JWT, no Cypher here.  All persistence is delegated to
-CredentialRepository.  make_password / check_password require only
-SECRET_KEY + PASSWORD_HASHERS — no database.
+No HTTP, no JWT, no Cypher, no password, no hashing, no credential check here.
+All persistence is delegated to UserIdentityRepository.
 
-SECURITY NOTE:
-  make_password produces a salted PBKDF2-SHA256 hash by default (Django's
-  PASSWORD_HASHERS default).  The plaintext password is NEVER stored, logged,
-  or returned.  check_password performs a constant-time comparison against the
-  stored hash.  The authenticate() method raises the same AuthenticationError
-  whether the username is unknown or the password is wrong — this prevents
-  user enumeration (HLD §5.1, §6.3).
+SECURITY CAVEAT (HLD §5.1, NFR-6, dev/demo ONLY):
+  Passwordless login performs NO authentication of identity.  Any well-formed
+  username is accepted and immediately provisioned/matched.  MUST NOT be
+  deployed to production, staging, or any publicly accessible environment.
 """
 
 from __future__ import annotations
 
 import logging
+import re
 
-from django.contrib.auth.hashers import check_password, make_password
-
-from graph.errors import GraphDuplicateUsernameError
-from graph.repositories import CredentialRepository
-from services.errors import AuthenticationError, ConflictError
+from graph.repositories import UserIdentityRepository
+from services.errors import ServiceValidationError
 
 logger = logging.getLogger(__name__)
+
+# HLD §5.1 username validation rule
+_USERNAME_MAX_LEN = 64
+_USERNAME_PATTERN = re.compile(r"^[A-Za-z0-9._-]+$")
 
 
 class AuthService:
     """
     Public interface:
-      register(username, password_hash_input) -> {userId, username}
-      authenticate(username, password) -> {userId, username}
+      login(username) -> {userId, username}
+      register(username) -> {userId, username}  (alias of login)
     """
 
     def __init__(
         self,
-        credential_repo: CredentialRepository | None = None,
+        user_identity_repo: UserIdentityRepository | None = None,
     ) -> None:
-        self._credentials = credential_repo or CredentialRepository()
+        self._identity = user_identity_repo or UserIdentityRepository()
 
     # ------------------------------------------------------------------
-    # register
+    # login — passwordless username-only (HLD §5.1)
     # ------------------------------------------------------------------
 
-    def register(self, username: str, password: str) -> dict:
+    def login(self, username: str) -> dict:
         """
-        Create a new user account.
+        Passwordless username-only login.
 
-        Hashes the supplied password with Django's make_password (PBKDF2-SHA256
-        with a random salt) before persisting.  The plaintext password is
-        discarded after hashing — it is never stored, logged, or returned.
+        Validates the username per HLD §5.1, then calls the Graph Service
+        get-or-create-by-username.  An unknown username is auto-provisioned;
+        an existing username simply matches its node — both return the same
+        response shape.
 
         Parameters
         ----------
-        username : str  — validated login handle (uniqueness enforced by Neo4j C5)
-        password : str  — plaintext password supplied by the caller; hashed here;
-                          MUST NOT be passed to the repository or stored anywhere
+        username : str  — raw username from the request (may need trimming)
 
         Returns
         -------
@@ -72,66 +68,101 @@ class AuthService:
 
         Raises
         ------
-        ConflictError          if the username is already taken.
-        GraphError subclasses  propagate unchanged for any other graph failure.
-        """
-        password_hash: str = make_password(password)
-        # plaintext password is no longer needed after this line
-        del password
+        ServiceValidationError  if the username is missing, blank, too long,
+                                or contains disallowed characters (→ 400).
+        GraphError subclasses   propagate unchanged for graph failures (→ 500).
 
-        try:
-            user_id: int = self._credentials.create_user_account(
-                username=username,
-                password_hash=password_hash,
+        SECURITY NOTE (HLD §5.1, NFR-6): no credential is checked.  Any
+        well-formed username is accepted.  Dev/demo only.
+        """
+        username = self._validate_username(username)
+
+        result = self._identity.get_or_create_by_username(username)
+
+        if result["created"]:
+            logger.info(
+                "AuthService.login: new user provisioned — userId=%d username=%s",
+                result["userId"],
+                result["username"],
             )
-        except GraphDuplicateUsernameError as exc:
-            raise ConflictError(
-                f"Username '{username}' is already taken."
-            ) from exc
-
-        logger.info("Registered new account: userId=%d username=%s", user_id, username)
-        return {"userId": user_id, "username": username}
-
-    # ------------------------------------------------------------------
-    # authenticate
-    # ------------------------------------------------------------------
-
-    def authenticate(self, username: str, password: str) -> dict:
-        """
-        Verify credentials and return the userId on success.
-
-        Fetches the User node by username (index-backed via C5), then runs
-        check_password against the stored hash.  On either failure (unknown
-        username or wrong password) raises AuthenticationError with the SAME
-        generic message — this is intentional to prevent user enumeration.
-
-        Parameters
-        ----------
-        username : str  — login handle supplied by the client
-        password : str  — plaintext password supplied by the client;
-                          compared against hash only; never stored or logged
-
-        Returns
-        -------
-        dict with keys {userId: int, username: str}
-
-        Raises
-        ------
-        AuthenticationError    on unknown username or wrong password
-                               (indistinguishable to the caller — HLD §5.1).
-        GraphError subclasses  propagate unchanged for graph failures.
-        """
-        user_row = self._credentials.get_user_by_username(username)
-
-        if user_row is None:
-            # User not found — same path as wrong password to prevent enumeration.
-            raise AuthenticationError("Invalid username or password.")
-
-        stored_hash: str = user_row["passwordHash"]
-        if not check_password(password, stored_hash):
-            raise AuthenticationError("Invalid username or password.")
+        else:
+            logger.info(
+                "AuthService.login: existing user matched — userId=%d username=%s",
+                result["userId"],
+                result["username"],
+            )
 
         return {
-            "userId": user_row["userId"],
-            "username": user_row["username"],
+            "userId": result["userId"],
+            "username": result["username"],
         }
+
+    # ------------------------------------------------------------------
+    # register — alias of login (HLD §5.1, compatibility no-op)
+    # ------------------------------------------------------------------
+
+    def register(self, username: str) -> dict:
+        """
+        Compatibility alias of login.
+
+        POST /api/v1/auth/register/ is retained only as a behavioural alias
+        of login — identical behaviour, identical request/response (HLD §5.1).
+        There is no distinct registration flow; first username-only login
+        implicitly establishes the account.
+
+        Parameters
+        ----------
+        username : str  — raw username from the request
+
+        Returns
+        -------
+        dict with keys {userId: int, username: str}
+
+        Raises
+        ------
+        ServiceValidationError  for invalid usernames.
+        GraphError subclasses   for graph failures.
+        """
+        return self.login(username)
+
+    # ------------------------------------------------------------------
+    # Internal helpers
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _validate_username(username: str) -> str:
+        """
+        Validate and coerce the username per HLD §5.1 rule.
+
+        1. Trim surrounding whitespace.
+        2. After trim: must be non-empty.
+        3. Length must be 1–64 characters.
+        4. Charset: ^[A-Za-z0-9._-]+$
+
+        Returns the trimmed username on success.
+        Raises ServiceValidationError on any violation.
+        """
+        if not isinstance(username, str):
+            raise ServiceValidationError(
+                "username: must be a non-empty string."
+            )
+
+        trimmed = username.strip()
+
+        if not trimmed:
+            raise ServiceValidationError(
+                "username: must not be blank after trimming whitespace."
+            )
+
+        if len(trimmed) > _USERNAME_MAX_LEN:
+            raise ServiceValidationError(
+                f"username: must be at most {_USERNAME_MAX_LEN} characters."
+            )
+
+        if not _USERNAME_PATTERN.match(trimmed):
+            raise ServiceValidationError(
+                "username: only alphanumerics, dots, underscores, and hyphens are allowed "
+                "(^[A-Za-z0-9._-]+$)."
+            )
+
+        return trimmed

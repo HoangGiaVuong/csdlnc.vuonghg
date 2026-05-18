@@ -133,6 +133,9 @@ services:
       JWT_ACCESS_TOKEN_LIFETIME_MINUTES: "${JWT_ACCESS_TOKEN_LIFETIME_MINUTES:-30}"
       JWT_REFRESH_TOKEN_LIFETIME_HOURS: "${JWT_REFRESH_TOKEN_LIFETIME_HOURS:-24}"
       DJANGO_DEBUG: "${DJANGO_DEBUG:-True}"
+      # CORS: comma-separated list of allowed browser origins (least-privilege).
+      # Override in .env if the SPA is served from a non-default origin.
+      CORS_ALLOWED_ORIGINS: "${CORS_ALLOWED_ORIGINS:-http://localhost:5173}"
     restart: unless-stopped
 
   # ---------------------------------------------------------------------------
@@ -140,11 +143,21 @@ services:
   # Build context referenced only (app code is a later stage).
   # Waits for backend service to be started (no deep healthcheck needed here;
   # the browser will retry API calls once backend is ready).
+  #
+  # VITE_API_BASE_URL must be baked into the SPA bundle at BUILD time (Vite
+  # replaces import.meta.env.VITE_* at build-time, not runtime).  The build
+  # arg below passes the URL through ARG/ENV in the frontend Dockerfile before
+  # `npm run build` executes.  The runtime `environment` key is kept as a
+  # harmless passthrough for serve/dev-server scenarios where the variable
+  # might be read at runtime, but the build arg is what actually matters for
+  # the compiled SPA.
   # ---------------------------------------------------------------------------
   frontend:
     build:
       context: ./frontend
       dockerfile: Dockerfile
+      args:
+        VITE_API_BASE_URL: "${VITE_API_BASE_URL:-http://localhost:8000/api/v1}"
     ports:
       - "${FRONTEND_PORT:-5173}:5173"
     depends_on:

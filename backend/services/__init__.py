@@ -2,9 +2,10 @@
 Service layer (HLD §6.1, Stage 4).
 
 This package owns all business logic:
-  - Typed application error classes (ValidationError, NotFoundError,
+  - Typed application error classes (ServiceValidationError, NotFoundError,
     ConflictError, AuthorizationError, AuthenticationError)
-  - AuthService         — register, authenticate (Neo4j-only, no ORM)
+  - AuthService         — passwordless login + register alias (Neo4j-only, no
+                          password/hash/credential anywhere; HLD §5.1, NFR-6)
   - MovieService        — paginated catalogue browse, genre list, movie detail
   - RatingService       — create/update/delete rating, paginated rating history
   - RecommendationService — user-based CF + cold-start fallback, item-based CF,

@@ -1,15 +1,17 @@
 """
 Django settings for the Movie Recommendation System backend.
 
-Neo4j-only architecture (HLD §2.7, §5, §6.1, §8):
+Passwordless, Neo4j-only architecture (HLD §2.7, §5, §6.1, §8, NFR-6):
   - No relational database, no SQLite, no Django ORM.
   - DATABASES is empty — Django will not attempt any SQL connection.
   - DB-dependent apps (admin, auth, contenttypes, sessions) are removed.
   - No migrate step is needed or valid.
-  - Credentials live on Neo4j User nodes (hashed via Django password hashers,
-    which need only SECRET_KEY and PASSWORD_HASHERS — no DB required).
-  - JWT tokens are issued manually via SimpleJWT token classes with a custom
-    `userId` claim; validated by a custom DRF auth class (api.authentication).
+  - User identity lives on Neo4j User nodes: userId + username ONLY.
+    NO credential, NO passwordHash is stored anywhere.
+  - Login is passwordless username-only (HLD §5.1, NFR-6 dev/demo caveat).
+  - JWT tokens are issued manually via SimpleJWT token classes with custom
+    `userId` and `username` claims; validated by a custom DRF auth class
+    (api.authentication).
 
 Configuration is driven entirely by environment variables (.env.example).
 No secrets appear in source.
@@ -22,6 +24,12 @@ Variables consumed:
   DJANGO_DEBUG        — True|False
   JWT_ACCESS_TOKEN_LIFETIME_MINUTES   — 30
   JWT_REFRESH_TOKEN_LIFETIME_HOURS    — 24
+  CORS_ALLOWED_ORIGINS — comma-separated list of allowed browser origins
+                         (default: http://localhost:5173)
+
+SECURITY CAVEAT (NFR-6): passwordless login = NO authentication of identity.
+Any well-formed username is accepted.  Dev/demo ONLY — MUST NOT be deployed
+to production, staging, or any publicly accessible environment.
 """
 
 from __future__ import annotations
@@ -66,7 +74,7 @@ ALLOWED_HOSTS: list[str] = os.environ.get("DJANGO_ALLOWED_HOSTS", "*").split(","
 #   rest_framework         ← DRF; no DB requirement
 #   rest_framework_simplejwt  ← JWT library; token classes used manually
 #                               (no for_user, no blacklist, no ORM queries)
-#   graph.apps.GraphConfig ← neo4j driver lifecycle
+#   graph.apps.GraphConfig ← neo4j driver lifecycle + startup step
 #   api.apps.ApiConfig     ← views, serializers, authentication class
 # ---------------------------------------------------------------------------
 INSTALLED_APPS: list[str] = [
@@ -74,6 +82,7 @@ INSTALLED_APPS: list[str] = [
     "django.contrib.contenttypes",
     "django.contrib.auth",
     # Third-party
+    "corsheaders",
     "rest_framework",
     "rest_framework_simplejwt",
     # Local
@@ -84,11 +93,41 @@ INSTALLED_APPS: list[str] = [
 
 # ---------------------------------------------------------------------------
 # Middleware — session/auth/message middleware removed (no DB, no sessions)
+#
+# CorsMiddleware MUST appear before CommonMiddleware (django-cors-headers
+# requirement) and is placed first so CORS preflight OPTIONS responses are
+# returned before any other middleware processes the request.
 # ---------------------------------------------------------------------------
 MIDDLEWARE: list[str] = [
+    "corsheaders.middleware.CorsMiddleware",  # CORS — must be first (before CommonMiddleware)
     "django.middleware.security.SecurityMiddleware",
     "django.middleware.common.CommonMiddleware",
 ]
+
+
+# ---------------------------------------------------------------------------
+# CORS — django-cors-headers (least-privilege, env-driven)
+#
+# SECURITY: explicit origin allowlist only — no CORS_ALLOW_ALL_ORIGINS.
+# The SPA authenticates via Authorization: Bearer <jwt> header (no cookies),
+# so CORS_ALLOW_CREDENTIALS is intentionally NOT set (defaults to False).
+# Allowed request headers and methods are not broadened beyond library
+# defaults, which already include Authorization, Content-Type, GET, POST,
+# PUT, DELETE, OPTIONS — exactly what this API uses.
+#
+# CORS_ALLOWED_ORIGINS env var: comma-separated browser origins, e.g.:
+#   CORS_ALLOWED_ORIGINS=http://localhost:5173,http://192.168.1.x:5173
+# Default (safe for local development): http://localhost:5173
+# ---------------------------------------------------------------------------
+_cors_origins_raw: str = os.environ.get(
+    "CORS_ALLOWED_ORIGINS", "http://localhost:5173"
+)
+CORS_ALLOWED_ORIGINS: list[str] = [
+    origin.strip() for origin in _cors_origins_raw.split(",") if origin.strip()
+]
+# CORS_ALLOW_ALL_ORIGINS is intentionally absent (never set to True).
+# CORS_ALLOW_CREDENTIALS is intentionally absent (defaults to False; JWT
+# header auth requires no credentials/cookies).
 
 
 # ---------------------------------------------------------------------------
@@ -106,20 +145,6 @@ ASGI_APPLICATION = "config.asgi.application"
 # and gunicorn start without a DB.  No `migrate` is needed or valid.
 # ---------------------------------------------------------------------------
 DATABASES: dict = {}
-
-
-# ---------------------------------------------------------------------------
-# Password hashers — Django's default PBKDF2-SHA256 hasher.
-#
-# make_password() and check_password() use these hashers and require only
-# SECRET_KEY — no database is needed.  Passwords are stored as salted
-# one-way hashes on Neo4j User nodes.  Plaintext passwords are never
-# persisted, logged, or returned anywhere.
-# ---------------------------------------------------------------------------
-PASSWORD_HASHERS: list[str] = [
-    "django.contrib.auth.hashers.PBKDF2PasswordHasher",
-    "django.contrib.auth.hashers.PBKDF2SHA1PasswordHasher",
-]
 
 
 # ---------------------------------------------------------------------------
@@ -152,9 +177,9 @@ REST_FRAMEWORK: dict = {
 # ---------------------------------------------------------------------------
 # SimpleJWT — token library configuration
 #
-# Tokens are constructed MANUALLY (RefreshToken(), AccessToken()) with a
-# custom `userId` claim.  for_user() is never called (no Django user model).
-# Signing uses SECRET_KEY (env-driven).  Lifetimes from env.
+# Tokens are constructed MANUALLY (RefreshToken(), AccessToken()) with custom
+# `userId` and `username` claims.  for_user() is never called (no Django user
+# model).  Signing uses SECRET_KEY (env-driven).  Lifetimes from env.
 # ---------------------------------------------------------------------------
 SIMPLE_JWT: dict = {
     "ACCESS_TOKEN_LIFETIME": timedelta(

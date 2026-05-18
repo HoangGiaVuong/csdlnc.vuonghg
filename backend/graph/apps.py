@@ -4,9 +4,19 @@ Django AppConfig for the graph package.
 Wires the driver shutdown hook to the process-exit signal so the neo4j
 driver is cleanly closed when the Django server stops (HLD §6.4).
 
-Also ensures the C5 UNIQUE constraint on User.username is present at
-startup so persisted/upgraded volumes that pre-date phase_0_schema.cypher
-get the constraint applied (TERTIARY fix for duplicate-username integrity).
+Also performs the idempotent backend startup step (HLD §5.1, §6.1):
+  (a) Ensures the C5 UNIQUE constraint on User.username is present so that
+      any subsequent MERGE (u:User {username:$username}) is race-safe.
+  (b) Ensures the devuser User node exists via get-or-create-by-username —
+      no password, no credential.  Equivalent to anyone logging in as devuser.
+
+Both steps tolerate Neo4j unavailability at startup: errors are caught and
+logged as WARNING so gunicorn is not blocked.  On the next restart the steps
+will be re-attempted.
+
+SECURITY CAVEAT (HLD §5.1, NFR-6): devuser is a credential-free dev/demo
+account.  It MUST NOT be deployed to production or publicly accessible
+environments.
 """
 
 import logging
@@ -14,6 +24,8 @@ import logging
 from django.apps import AppConfig
 
 logger = logging.getLogger(__name__)
+
+_DEV_USERNAME = "devuser"
 
 
 class GraphConfig(AppConfig):
@@ -26,23 +38,39 @@ class GraphConfig(AppConfig):
 
         atexit.register(close_driver)
 
-        # TERTIARY FIX: idempotently apply the C5 UNIQUE constraint on
-        # User.username so volumes that were never initialised with
-        # phase_0_schema.cypher still get the DB-level uniqueness backstop.
-        # Errors are caught and logged as WARNING — a Neo4j-unavailable error
-        # at startup must NOT prevent gunicorn from starting (mirrors the
-        # tolerance pattern used by the seed_dev_user management command).
+        # Backend startup step (HLD §5.1):
+        # (a) Ensure C5 UNIQUE constraint on User.username exists.
+        # (b) Ensure devuser node exists (credential-free get-or-create).
+        # Both are no-ops if already applied.  Errors are tolerated so that
+        # gunicorn starts even when Neo4j is not yet available.
         try:
-            from graph.repositories import CredentialRepository
+            from graph.repositories import UserIdentityRepository
 
-            CredentialRepository().ensure_username_unique_constraint()
+            repo = UserIdentityRepository()
+
+            # (a) Ensure C5 UNIQUE constraint
+            repo.ensure_username_unique_constraint()
             logger.info(
                 "graph.apps: user_username_unique constraint ensured on Neo4j."
             )
+
+            # (b) Ensure devuser node exists (passwordless get-or-create)
+            result = repo.get_or_create_by_username(_DEV_USERNAME)
+            if result["created"]:
+                logger.info(
+                    "graph.apps: devuser provisioned in Neo4j (userId=%d).",
+                    result["userId"],
+                )
+            else:
+                logger.info(
+                    "graph.apps: devuser already exists in Neo4j (userId=%d).",
+                    result["userId"],
+                )
+
         except Exception as exc:  # noqa: BLE001
             logger.warning(
-                "graph.apps: could not ensure user_username_unique constraint "
-                "(Neo4j may not be ready yet — constraint will be applied on "
-                "next restart). Error: %s",
+                "graph.apps: could not complete backend startup step "
+                "(Neo4j may not be ready yet — will retry on next restart). "
+                "Error: %s",
                 exc,
             )

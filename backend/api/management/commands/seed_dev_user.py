@@ -1,59 +1,58 @@
 """
 Management command: seed_dev_user
 
-Idempotently seeds the developer test account (devuser / DevPass123!) into
-Neo4j at backend startup.  No Django ORM / no SQL.
+Idempotently ensures the developer test account (username='devuser') exists
+as a Neo4j User node at backend startup.  No password, no credential.
 
 Design notes
 ------------
-- Fully idempotent: guarded by CredentialRepository.get_user_by_username()
-  so running on every container start is safe (MERGE semantics: no-op if
-  the user already exists).
-- Password is hashed via make_password() (Django's standard PBKDF2 hasher)
-  before it is written to Neo4j.  The plaintext credential is never stored,
-  logged, or returned.
+- Passwordless: the User node carries only userId and username — no
+  passwordHash is stored, set, or hashed anywhere in this command.
+- Fully idempotent: uses UserIdentityRepository.get_or_create_by_username()
+  (MERGE semantics: no-op if the user already exists).  Safe to run on every
+  container start.
 - Neo4j unavailability at seed time is tolerated: the exception is caught,
-  a warning is logged, and the command exits with code 0 so that gunicorn
-  is not blocked.  On the next restart the seed will be re-attempted.
+  a warning is logged, and the command exits cleanly so that gunicorn is
+  not blocked.  On the next restart the seed will be re-attempted.
+- Redundant with graph.apps.GraphConfig.ready() which already performs this
+  step at startup (HLD §5.1).  This command is kept so the Dockerfile CMD
+  continues to work unchanged and provides an explicit, visible idempotent
+  no-op when devuser is already present.
 
-SECURITY NOTE FOR REVIEWER
----------------------------
-The credential devuser / DevPass123! is an intentionally developer-requested
-dev account.  It exists only to allow developers to log in immediately after a
-fresh container start without manual registration.  The password is hashed
-with Django's standard PBKDF2-SHA256 hasher — NEVER stored in plaintext.
-This credential MUST be rotated / disabled before the service is promoted
-to a production or publicly accessible environment.
+SECURITY NOTE FOR REVIEWER (HLD §5.1, NFR-6)
+----------------------------------------------
+The devuser account is a credential-free dev/demo convenience.  It carries
+NO password and NO hash.  Anyone can log in as devuser (and as any other
+username) because login is passwordless.  This MUST NOT be deployed to
+production, staging, or any publicly accessible environment.
 """
 
 from __future__ import annotations
 
 import logging
 
-from django.contrib.auth.hashers import make_password
 from django.core.management.base import BaseCommand
 
 from graph.errors import GraphError
-from graph.repositories import CredentialRepository
+from graph.repositories import UserIdentityRepository
 
 logger = logging.getLogger(__name__)
 
 _DEV_USERNAME = "devuser"
-_DEV_PASSWORD = "DevPass123!"
 
 
 class Command(BaseCommand):
-    help = "Idempotently seeds the dev account (devuser/DevPass123!) into Neo4j."
+    help = "Idempotently ensures the credential-free devuser account exists in Neo4j."
 
     def handle(self, *args, **options) -> None:
-        repo = CredentialRepository()
+        repo = UserIdentityRepository()
 
         try:
-            existing = repo.get_user_by_username(_DEV_USERNAME)
+            result = repo.get_or_create_by_username(_DEV_USERNAME)
         except GraphError as exc:
             logger.warning(
-                "seed_dev_user: could not check for existing devuser (Neo4j may "
-                "not be ready yet). Skipping seed. Error: %s",
+                "seed_dev_user: could not ensure devuser in Neo4j (Neo4j may "
+                "not be ready yet). Skipping. Error: %s",
                 exc,
             )
             self.stdout.write(
@@ -63,32 +62,13 @@ class Command(BaseCommand):
             )
             return
 
-        if existing is not None:
+        if result["created"]:
             self.stdout.write(
-                f"seed_dev_user: '{_DEV_USERNAME}' already exists in Neo4j — skipped."
+                f"seed_dev_user: created '{_DEV_USERNAME}' in Neo4j "
+                f"(userId={result['userId']})."
             )
-            return
-
-        password_hash: str = make_password(_DEV_PASSWORD)
-        # Plaintext _DEV_PASSWORD is not used after this point.
-
-        try:
-            user_id: int = repo.create_user_account(
-                username=_DEV_USERNAME,
-                password_hash=password_hash,
-            )
-        except GraphError as exc:
-            logger.warning(
-                "seed_dev_user: failed to create devuser in Neo4j. Error: %s",
-                exc,
-            )
+        else:
             self.stdout.write(
-                self.style.WARNING(
-                    f"seed_dev_user: creation failed — {exc}"
-                )
+                f"seed_dev_user: '{_DEV_USERNAME}' already exists in Neo4j "
+                f"(userId={result['userId']}) — skipped."
             )
-            return
-
-        self.stdout.write(
-            f"seed_dev_user: created '{_DEV_USERNAME}' in Neo4j (userId={user_id})."
-        )

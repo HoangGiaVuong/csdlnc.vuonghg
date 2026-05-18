@@ -10,43 +10,63 @@ Serializers are plain serializers.Serializer (not ModelSerializer) because
 application data lives in Neo4j, not the ORM.  They validate and shape only —
 no database access, no business logic.
 
-Constraints enforced here (HLD §6.2):
+Constraints enforced here (HLD §6.2, §5.1):
+  - username: trimmed, non-empty, 1–64 chars, charset ^[A-Za-z0-9._-]+$
+    (mirrors the §5.1 rule enforced at the service layer for defense-in-depth)
+  - NO password field anywhere — login is passwordless username-only (NFR-6)
   - rating ∈ {0.5, 1.0, 1.5, … 5.0}  (half-step, 0.5 ≤ x ≤ 5.0)
   - pagination: page ≥ 1, 1 ≤ limit ≤ 100 (HLD §4.2)
-  - auth credentials: username non-empty, password non-empty
   - search/genre: optional strings, stripped of whitespace
   - rec limit: 1 ≤ limit ≤ 100
 """
 
 from __future__ import annotations
 
+import re
+
 from rest_framework import serializers
 
+# HLD §5.1 username charset pattern — mirrors service-layer rule
+_USERNAME_PATTERN = re.compile(r"^[A-Za-z0-9._-]+$")
+
 
 # ---------------------------------------------------------------------------
-# Auth serializers
+# Auth serializers — passwordless username-only (HLD §5.1, NFR-6)
 # ---------------------------------------------------------------------------
 
-class RegisterSerializer(serializers.Serializer):
-    """Validates registration credentials (POST /api/v1/auth/register)."""
+class UsernameOnlySerializer(serializers.Serializer):
+    """
+    Validates the username for POST /api/v1/auth/login/ and
+    POST /api/v1/auth/register/ (register is a login alias).
+
+    HLD §5.1 rule:
+      - trim surrounding whitespace
+      - after trim: non-empty
+      - length 1–64 characters
+      - charset ^[A-Za-z0-9._-]+$
+
+    NO password field.  This serializer is intentionally credential-free.
+    """
 
     username = serializers.CharField(
         min_length=1,
-        max_length=150,
+        max_length=64,
         trim_whitespace=True,
     )
-    password = serializers.CharField(
-        min_length=8,
-        max_length=128,
-        write_only=True,
-    )
+
+    def validate_username(self, value: str) -> str:
+        """Enforce charset ^[A-Za-z0-9._-]+$ per HLD §5.1."""
+        if not _USERNAME_PATTERN.match(value):
+            raise serializers.ValidationError(
+                "Only alphanumerics, dots, underscores, and hyphens are allowed "
+                "([A-Za-z0-9._-])."
+            )
+        return value
 
 
-class LoginSerializer(serializers.Serializer):
-    """Validates login credentials (POST /api/v1/auth/login)."""
-
-    username = serializers.CharField(min_length=1, max_length=150)
-    password = serializers.CharField(min_length=1, write_only=True)
+# Aliases kept so imports in views remain clear
+LoginSerializer = UsernameOnlySerializer
+RegisterSerializer = UsernameOnlySerializer
 
 
 class RefreshTokenSerializer(serializers.Serializer):
