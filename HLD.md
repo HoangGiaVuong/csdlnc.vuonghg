@@ -63,7 +63,7 @@ Rationale: PRD §1.4 mandates these four siblings; Compose orchestrates the thre
 | Service | Image basis | Ports (internal) | Depends on | Key config |
 |---|---|---|---|---|
 | `neo4j` | Official Neo4j + GDS plugin | 7687 (Bolt), 7474 (HTTP) | — | Heap init/max ≈2G, pagecache ≈2G, container mem ≈5G, `NEO4J_PLUGINS=["graph-data-science"]`, GDS procedures allow-listed, `datasets/` mounted to import dir RO (NFR-3/4/5) |
-| `backend` | Python 3.x + pip | 8000 | `neo4j` (Bolt-ready) | `NEO4J_URI`, `NEO4J_USER`, `NEO4J_PASSWORD`, `DJANGO_SECRET_KEY`, JWT lifetimes — all via env. **No SQL database, no DB volume, no `migrate`** — Neo4j is the only datastore (credentials live on the Neo4j `User` node, §2.7/§5); the only data dependency is Neo4j Bolt readiness |
+| `backend` | Python 3.x + pip | 8000 | `neo4j` (Bolt-ready) | `NEO4J_URI`, `NEO4J_USER`, `NEO4J_PASSWORD`, `DJANGO_SECRET_KEY`, JWT lifetimes — all via env. **No SQL database, no DB volume, no `migrate`** — Neo4j is the only datastore (the `User` node holds identity only — `userId` + `username`, no credential; §2.7/§5); the only data dependency is Neo4j Bolt readiness |
 | `frontend` | Node + npm (Vite) | 5173 | `backend` (started) | `VITE_API_BASE_URL` pointing at backend |
 
 ETL (`/db_scripts`) is an operational, run-once step at provisioning time (PRD Feature 14, §1.5 "no scheduled re-ETL"); it is not a long-running Compose service.
@@ -80,7 +80,7 @@ This is a Labeled Property Graph over an immutable, externally-sourced MovieLens
 
 | Label | Properties (name · type) | Natural key | Purpose / requirement |
 |---|---|---|---|
-| `User` | `userId:int`, `username:string`, `passwordHash:string` | `userId` (and unique `username`) | A registered account whose ratings drive recommendations. Carries the dataset identity **and** the authentication credentials — Neo4j is the backend's only datastore (see §2.7) |
+| `User` | `userId:int`, `username:string` (nullable for dataset-loaded users — see §2.5/§2.7) | `userId` (and unique `username` where present) | A login/account node whose ratings drive recommendations. Carries identity only — `userId` (stable key) + `username` (login handle). **No credential is stored** — login is passwordless username-only (see §2.7, §5; NFR-6 dev/demo caveat) |
 | `Movie` | `movieId:int`, `title:string`, `year:int`, `imdbId:string` (nullable), `tmdbId:string` (nullable) | `movieId` | Catalogue item (Features 4–7). `imdbId/tmdbId` ingested, never surfaced (PRD §1.5) |
 | `Genre` | `name:string` | `name` | Genre facet for filtering (Feature 6) |
 | `GenomeTag` | `tagId:int`, `tag:string` | `tagId` | Genome tag vocabulary; relevance carried on the edge (Feature 7, item-based CF) |
@@ -106,9 +106,9 @@ Direction rationale: traversals always anchor on `User` (recs) or `Movie` (detai
 | C2 | `Movie.movieId` UNIQUE | O(1) movie seek for detail / item-based anchor |
 | C3 | `GenomeTag.tagId` UNIQUE | Deduplicated genome vocabulary; fast genome join |
 | C4 | `Genre.name` UNIQUE | Deduplicated genre nodes; fast genre-filter anchor |
-| C5 | `User.username` UNIQUE | Enforces no duplicate accounts (Feature 1 register-conflict rule); O(1) credential lookup on login |
+| C5 | `User.username` UNIQUE | Username is the unique identity handle; O(1) seek for the get-or-create-by-username login lookup, and the database-level guarantee that the idempotent auto-provision `MERGE` cannot create two `User` nodes for the same username |
 
-Each unique constraint creates a backing index. Anchor seeks via C1/C2/C4 are constant-time; all subsequent hops use Neo4j index-free adjacency. This is the structural basis for meeting NFR-1/NFR-2 (§4.6). C5 makes the username uniqueness check a constant-time seek and provides the database-level guarantee behind the `409 CONFLICT` on duplicate registration (§4.4, §5.1).
+Each unique constraint creates a backing index. Anchor seeks via C1/C2/C4 are constant-time; all subsequent hops use Neo4j index-free adjacency. This is the structural basis for meeting NFR-1/NFR-2 (§4.6). C5 makes the by-username login lookup a constant-time seek and guarantees the auto-provision `MERGE (u:User {username:$username})` is race-safe — at most one `User` per username (§5.1). C5 applies only to non-null `username` values; dataset-loaded `User` nodes carry no `username` (§2.5) and never collide with login-provisioned nodes.
 
 Supporting index: a range/text index on `Movie.title` for title search (Feature 5) so substring search is index-assisted at MovieLens-1M scale.
 
@@ -129,19 +129,26 @@ Supporting index: a range/text index on `Movie.title` for title search (Feature 
 - **Update** (Feature 9): same `MERGE`, overwrite `rating`/`timestamp`.
 - **Delete** (Feature 9): `DELETE` the `RATED` relationship. **Hard delete** — soft delete is deliberately not used: PRD Feature 9 requires the rating to "no longer influence recommendations", which a hard delete achieves directly; no requirement preserves rating history after deletion.
 
-### 2.7 User identity and credential storage (constraint for §3 and §5)
+### 2.7 User identity — passwordless, no credential storage (constraint for §3 and §5)
 
-Neo4j is the backend's **only** datastore — there is no relational database, no SQLite, and no Django ORM. Both the dataset identity **and** the authentication credentials live on the Neo4j `User` node:
+Neo4j is the backend's **only** datastore — there is no relational database, no SQLite, and no Django ORM. The `User` node carries **identity only**; **no credential of any kind is stored, hashed, or verified** — login is passwordless username-only (PRD Features 1–2, §1.8; NFR-6).
 
 | Property | Role |
 |---|---|
 | `userId:int` | Stable identity key; the JWT `userId` claim and every user-scoped query bind to it |
-| `username:string` | Login handle; UNIQUE (C5); duplicate on register → `CONFLICT` |
-| `passwordHash:string` | Strong one-way hash produced by Django's password hashers (`make_password`); the plaintext password is **never** stored, logged, or returned |
+| `username:string` (nullable) | Login handle; UNIQUE where present (C5). Present on every login-provisioned node; **absent** on dataset-loaded `User` nodes (§2.5) |
 
-On registration the backend allocates a `userId`, hashes the password, and creates the `User` node carrying `userId` + `username` + `passwordHash` in a single write; C5 guarantees username uniqueness at the database level. The Graph Service is therefore also the **credential repository** — it owns the Cypher to create a credential-bearing `User` node, fetch a `User` by `username` (for login), and check username availability. Ratings and recommendations continue to key exclusively off `userId` (`(User {userId:$userId})`); credential properties never participate in traversal queries.
+**Auto-provision (get-or-create by username).** There is no registration step and no credential check. On a username-only login the Graph Service performs an idempotent get-or-create:
 
-Constraint: passwords are persisted **only** as a strong, salted one-way hash via Django's hashers. No service or query path may read, compare, or surface a plaintext password; verification is hash-comparison only (§5).
+1. `MERGE (u:User {username:$username})` — C5 makes this race-safe (at most one node per username). **C5 ownership:** ETL Phase 0 (§3.1) creates C1–C4 only; the constraint backing the username identity (C5) is created by the **backend startup step** (`CREATE CONSTRAINT IF NOT EXISTS`, idempotent) — the same step that writes the `devuser` seed — and **must run before the first auto-provision `MERGE`**. This keeps the ETL scripts (§3) unchanged while guaranteeing C5 exists on the runtime auth path the Graph Service owns.
+2. If the node was newly created (`ON CREATE`), allocate a fresh `userId` from the existing atomic counter scheme used by ETL (`MERGE (c:Counter {name:'userId'}) ON CREATE SET c.value=<seed-above-dataset-max> ... SET c.value = c.value + 1`) and set it on the node. The seed must start strictly above the maximum dataset `userId` so login-provisioned IDs never collide with ETL-loaded IDs.
+3. Return `userId` (and `username`) for token issuance.
+
+The Graph Service is therefore a **username identity repository** — it owns the Cypher to get-or-create a `User` by `username` and return its `userId`. It performs **no** password hashing, no password verification, no username-availability/conflict check (the operation is idempotent — an existing username simply matches the existing node and logs that user in). Ratings and recommendations continue to key exclusively off `userId` (`(User {userId:$userId})`).
+
+> **SECURITY CAVEAT (NFR-6 — developer-accepted, dev/demo only).** Because no credential is stored or checked, login provides **NO authentication of identity** — anyone may log in as any username and obtain that username's session and data. This is an explicit dev/demo trade-off; it **MUST NOT** be deployed to production, staging, or any publicly accessible environment.
+
+**Relationship to dataset-loaded users.** ETL-loaded `User` nodes (from `rating.csv`/`tag.csv`) have only a `userId` and **no `username`** (§2.5); they are not loginable. A username-only login auto-provisions a **new** `User` node (its own fresh `userId`, above the dataset range) — it does **not** retro-link to, claim, or rename any dataset user. The two populations are disjoint by design; dataset users contribute to collaborative-filtering signal but are never authenticated as themselves.
 
 ---
 
@@ -208,11 +215,11 @@ Rule: no bare responses; every response is enveloped. Rationale: a single shape 
 
 | Code | HTTP | When |
 |---|---|---|
-| `VALIDATION_ERROR` | 400 | Malformed/invalid request body or query params (incl. rating out of 0.5–5.0) |
-| `AUTHENTICATION_ERROR` | 401 | Missing/invalid/expired token; bad login credentials |
+| `VALIDATION_ERROR` | 400 | Malformed/invalid request body or query params (incl. rating out of 0.5–5.0; **missing or malformed `username` on login** — §5.1) |
+| `AUTHENTICATION_ERROR` | 401 | Missing/invalid/expired token on a protected route. **Not used for login** — login is passwordless, there is no "wrong credential" case |
 | `AUTHORIZATION_ERROR` | 403 | Valid token but operating on data not owned by the caller |
 | `NOT_FOUND` | 404 | Requested movie/rating/resource does not exist |
-| `CONFLICT` | 409 | Duplicate username on register; duplicate rating create where update is required |
+| `CONFLICT` | 409 | Duplicate rating create where update is required (login is idempotent auto-provision — never a username conflict) |
 | `SERVER_ERROR` | 500 | Any unexpected internal failure incl. wrapped graph/driver errors |
 
 Closed taxonomy: a condition not fitting a code requires extending this table — endpoints never invent codes. Raw Neo4j errors are caught in the Graph Service and surface only as `SERVER_ERROR` (PRD §1.4: no driver errors leak).
@@ -246,31 +253,34 @@ The frontend renders this as a plain-language sentence (§7.6). Rationale: a sin
 
 ## 5. Authentication Design
 
-PRD Features 1–3, §1.4. Completed before data model/API because it constrains both.
+PRD Features 1–3, §1.4, §1.8; NFR-6. Completed before data model/API because it constrains both.
 
-Custom Neo4j-backed authentication. There is **no Django ORM auth, no relational DB, and no `migrate`**. `DATABASES` is empty; the Django apps that require a database (`admin`, `auth`, `contenttypes`, `sessions`) are removed from `INSTALLED_APPS`. Identity and credentials live on the Neo4j `User` node (§2.7); `djangorestframework-simplejwt` (PRD §1.6) is used purely as the JWT token library — tokens are constructed manually (not via the ORM-bound `for_user`).
+Custom Neo4j-backed, **passwordless username-only** session issuance. There is **no Django ORM auth, no relational DB, and no `migrate`**. `DATABASES` is empty; the Django apps that require a database (`admin`, `auth`, `contenttypes`, `sessions`) are removed from `INSTALLED_APPS` — **except** the minimal apps SimpleJWT requires on its import path, which remain solely for the JWT token library (no DB tables are migrated; this is an import dependency, not a datastore). Identity lives on the Neo4j `User` node (§2.7) as `userId` + `username` only — **no credential is stored, hashed, or verified.** `djangorestframework-simplejwt` (PRD §1.6) is used purely as the JWT token library — tokens are constructed manually with a `userId` claim (never the ORM-bound `for_user`).
 
-### 5.1 Token strategy
+> **SECURITY CAVEAT (NFR-6 — developer-accepted, dev/demo ONLY).** Passwordless username-only login performs **NO authentication of identity**. Any well-formed username is accepted and immediately granted a JWT session for that username (auto-provisioned if new); anyone can log in as anyone and obtain that user's data. This is an explicit, developer-accepted trade-off acceptable **ONLY for local development and demo**. It **MUST NOT** be deployed to production, staging, or any publicly accessible environment, and downstream sections/writers must not silently "harden" it into credential auth nor present it as secure.
+
+### 5.1 Token strategy (passwordless username-only)
 
 | Aspect | Decision |
 |---|---|
-| Registration | `POST /api/v1/auth/register` — Service hashes the password with Django's `make_password`, the Graph Service creates a `User` node (`userId`, `username`, `passwordHash`); duplicate `username` (C5 violation) → `409 CONFLICT`; weak/malformed input → `400 VALIDATION_ERROR` |
-| Login | `POST /api/v1/auth/login` — Graph Service fetches the `User` by `username`; Service verifies the supplied password with Django's `check_password` against `passwordHash`; success issues the token pair, failure (unknown username or bad password, indistinguishably) → `401 AUTHENTICATION_ERROR` |
-| Credential issued on login | JWT **access** + **refresh** token pair built via SimpleJWT `RefreshToken`/`AccessToken` constructed **manually** with a custom `userId` claim — never `for_user(...)` (no Django user model exists). Signed with `DJANGO_SECRET_KEY`; lifetimes from env |
-| Refresh | `POST /api/v1/auth/refresh` — a valid refresh token is exchanged for a new access token carrying the same `userId` claim, using SimpleJWT's token classes directly (no ORM lookup) |
-| Password hashing | Django password hashers (`make_password` / `check_password`) — these need no database. Stored value is a salted one-way hash; plaintext is never persisted or logged |
+| Registration | **No distinct registration flow.** First username-only login implicitly establishes the account (PRD Feature 1). `POST /api/v1/auth/register` is **retained only as an alias of login** — identical behaviour, identical request/response, same handler (idempotent get-or-create + token issuance); it is a compatibility no-op alias, **not** a credential-creating endpoint. (Frontend has no separate Register form — §7.2.) |
+| Login | `POST /api/v1/auth/login` — body is **`{ username }` only** (no password field anywhere). Service validates the username (§5.1 rule below); Graph Service performs the idempotent get-or-create-by-username (§2.7) returning `userId`; Service issues the token pair. There is **no password, no verification, no `AUTHENTICATION_ERROR` on login** — an unknown username is auto-provisioned, not rejected. Only malformed/missing username → `400 VALIDATION_ERROR` |
+| Username validation rule | `username`: required; coerce by trimming surrounding whitespace; after trim must be a non-empty string, length **1–64** characters, allowed charset **`[A-Za-z0-9._-]`** (alphanumerics plus dot, underscore, hyphen). Validation failure → `400 VALIDATION_ERROR` with field `username`. (PRD left the rule to the HLD; this is the chosen rule — DRF serializer-enforced at the API edge, §6.2.) |
+| Credential issued on login | JWT **access** + **refresh** token pair built via SimpleJWT `RefreshToken`/`AccessToken` constructed **manually** with custom `userId` (and `username`) claims — never `for_user(...)` (no Django user model exists). Signed with `DJANGO_SECRET_KEY`; lifetimes from env |
+| Refresh | `POST /api/v1/auth/refresh` — a valid refresh token is exchanged for a new access token carrying the same `userId` claim, using SimpleJWT's token classes directly. **No username re-supplied, no get-or-create re-run, no credential recheck** — the refresh token alone authorises the new access token |
+| Logout | Client-side token disposal only (§5.2). No server call, no credential interaction |
 | Client storage | Access + refresh tokens in browser memory via React Context, mirrored to `localStorage` so a page reload restores the session (no server-side session store; SPA must survive refresh). Trade-off accepted: PRD §1.5 excludes production hardening; XSS mitigation beyond React defaults is out of scope |
 | Transmission | `Authorization: Bearer <accessToken>` header on every protected request (injected by Axios interceptor, §7.5) |
-| Server validation per request | A **custom DRF authentication class** validates the JWT signature + expiry + token type via SimpleJWT, then resolves identity from the token's `userId` claim (optionally confirming the `User` node still exists in Neo4j); `request.user` exposes the authenticated `userId`. No ORM user lookup occurs |
+| Server validation per request | A **custom DRF authentication class** validates the JWT signature + expiry + token type via SimpleJWT, then resolves identity from the token's `userId` claim (optionally confirming the `User` node still exists in Neo4j); `request.user` exposes the authenticated `userId`. No ORM user lookup, no credential lookup, occurs |
 
-**Seeded developer account.** An idempotent backend startup step ensures a Neo4j `User` node `devuser` / `DevPass123!` exists (created via `MERGE` on `username` with a `make_password` hash and an allocated `userId`; no-op if already present). This is a **dev-only convenience credential** — flagged for removal/rotation before any production use; production hardening is out of scope (PRD §1.5).
+**Backend startup step (C5 + dev account).** An idempotent backend startup step, once Neo4j is reachable, (a) ensures constraint **C5** (`User.username` UNIQUE) exists via `CREATE CONSTRAINT IF NOT EXISTS` — required before any auto-provision `MERGE` is race-safe, since ETL Phase 0 creates only C1–C4 (§2.7, §3.1); and (b) ensures a Neo4j `User` node with `username='devuser'` exists (`MERGE (u:User {username:'devuser'})` with an allocated `userId`; **no password, no hash**; no-op if present). The `devuser` seed is now exactly equivalent to anyone logging in as `devuser`. Both are **dev-only** conveniences under the NFR-6 caveat; production hardening is out of scope (PRD §1.5).
 
 ### 5.2 Token lifecycle
 
 | Event | Behaviour |
 |---|---|
 | Access token expiry | Short-lived (≈30 min). On a 401 `AUTHENTICATION_ERROR`, the Axios interceptor transparently calls refresh once and replays the original request |
-| Refresh | `POST /api/v1/auth/refresh` exchanges a valid refresh token (≈24 h) for a new access token bearing the same `userId` claim, via SimpleJWT token classes directly (no ORM/user-model lookup). Refresh failure ⇒ force logout + redirect to login |
+| Refresh | `POST /api/v1/auth/refresh` exchanges a valid refresh token (≈24 h) for a new access token bearing the same `userId` claim, via SimpleJWT token classes directly (no ORM/user-model lookup, **no username re-supply, no credential recheck, no get-or-create re-run** — the refresh token is sufficient). Refresh failure ⇒ force logout + redirect to login |
 | Logout | **Client-side disposal only** (PRD §1.5: no server-side blacklisting beyond SimpleJWT defaults). Frontend clears tokens from context + `localStorage`; no server call |
 
 ### 5.3 Data access constraint (hard constraint)
@@ -283,8 +293,8 @@ Propagation: every rating/history/recommendation service signature takes `userId
 
 | Route | Class |
 |---|---|
-| `POST /api/v1/auth/register` | Public |
-| `POST /api/v1/auth/login` | Public |
+| `POST /api/v1/auth/register` | Public (compatibility alias of login — §5.1) |
+| `POST /api/v1/auth/login` | Public (passwordless — username only) |
 | `POST /api/v1/auth/refresh` | Public (consumes refresh token) |
 | `GET /api/v1/movies` (browse/search/genre) | Protected |
 | `GET /api/v1/movies/{movieId}` | Protected |
@@ -321,11 +331,11 @@ All catalogue/rec routes are Protected: PRD §1.4 states recommendations are per
 
 | Tier | Owns | Must not |
 |---|---|---|
-| **API (DRF views/serializers)** | Auth enforcement, the custom register/login/refresh views, the custom JWT authentication class, request validation, response envelope, error→HTTP mapping (closed §4.4 taxonomy) | Contain business rules or call the driver |
-| **Service** | Rating-range rule, cold-start `<5` decision, rec orchestration, XAI assembly, pagination math, **auth business rules** (password hash via `make_password`, verify via `check_password`, duplicate-username → `CONFLICT`, bad credentials → `AUTHENTICATION_ERROR`, token issuance orchestration) | Build/execute Cypher; touch the driver |
-| **Graph Service** | The `neo4j` driver lifecycle, every Cypher/GDS statement, record→dict mapping, driver-error catching, **the credential repository** (create `User` node with `username`+`passwordHash`+`userId`, fetch `User` by `username`, check username availability, idempotent `devuser` seed write) | Make HTTP/business decisions; hash/verify passwords; issue tokens |
+| **API (DRF views/serializers)** | Auth enforcement, the custom login/refresh views (+ register alias), the custom JWT authentication class, request validation (incl. the §5.1 username rule — no password field exists in any serializer), response envelope, error→HTTP mapping (closed §4.4 taxonomy) | Contain business rules or call the driver |
+| **Service** | Rating-range rule, cold-start `<5` decision, rec orchestration, XAI assembly, pagination math, **auth business rules** (validate username per §5.1, call Graph Service get-or-create-by-username, orchestrate token issuance). **No password hashing, no password verification, no credential errors** | Build/execute Cypher; touch the driver |
+| **Graph Service** | The `neo4j` driver lifecycle, every Cypher/GDS statement, record→dict mapping, driver-error catching, **the username identity repository** (idempotent get-or-create `User` by `username` → returns `userId`, allocating `userId` from the atomic counter on create; startup C5 `CREATE CONSTRAINT IF NOT EXISTS` + idempotent `devuser` seed write — no credential) | Make HTTP/business decisions; issue tokens; store/verify any credential |
 
-**No relational database.** `DATABASES` is empty, the DB-dependent Django apps (`admin`, `auth`, `contenttypes`, `sessions`) are removed, and there is no `migrate` step. Neo4j is the only datastore; the Graph Service is the sole persistence owner for both catalogue data and credentials. The idempotent `devuser` seed (§5.1) runs as a backend startup step that writes a Neo4j `User` node — it is not an ORM fixture or migration.
+**No relational database.** `DATABASES` is empty and there is no `migrate` step. DB-dependent Django apps are removed from `INSTALLED_APPS`, **except** the minimal apps SimpleJWT requires on its import path (`contenttypes`, `auth`) which are kept **only to satisfy the JWT library import** — no tables are created or migrated, they are not used as a datastore. Neo4j is the only datastore; the Graph Service is the sole persistence owner for catalogue data and the `User` identity nodes (`userId` + `username`, **no credential**). The idempotent `devuser` seed (§5.1) runs as a backend startup step writing a credential-free Neo4j `User` node — not an ORM fixture or migration.
 
 ### 6.2 Input validation at the boundary
 
@@ -333,7 +343,7 @@ DRF Serializers validate every request body/query param at the API edge (rating 
 
 ### 6.3 Typed error taxonomy → HTTP
 
-Service raises typed application errors (`ValidationError`, `AuthenticationError`, `NotFoundError`, `ConflictError`, `AuthorizationError`). Auth specifically: duplicate username on register ⇒ `ConflictError` → `409 CONFLICT`; unknown username or wrong password on login ⇒ `AuthenticationError` → `401 AUTHENTICATION_ERROR` (the two are indistinguishable to the client). Graph Service catches every `neo4j` driver/`Neo4jError` and re-raises as a generic `GraphError`. A single DRF custom exception handler maps each typed error to its §4.4 code/status and envelope. Default catch-all ⇒ `500 SERVER_ERROR`. No Cypher/driver text ever reaches the client.
+Service raises typed application errors (`ValidationError`, `AuthenticationError`, `NotFoundError`, `ConflictError`, `AuthorizationError`). Auth specifically: login raises **only** `ValidationError` → `400 VALIDATION_ERROR` for a missing/malformed username (§5.1) — there is **no `AuthenticationError` and no `ConflictError` on the login/register-alias path** (login is idempotent auto-provision: an unknown username is created, an existing username matches). `AuthenticationError` → `401 AUTHENTICATION_ERROR` arises **only** from the custom JWT auth class on protected routes (missing/invalid/expired token); `ConflictError` → `409 CONFLICT` remains for the duplicate-rating-create case (§4.4). Graph Service catches every `neo4j` driver/`Neo4jError` and re-raises as a generic `GraphError`. A single DRF custom exception handler maps each typed error to its §4.4 code/status and envelope. Default catch-all ⇒ `500 SERVER_ERROR`. No Cypher/driver text ever reaches the client.
 
 ### 6.4 Driver lifecycle
 
@@ -373,9 +383,9 @@ If the authenticated user has `< 5` `RATED` relationships ⇒ return **Global To
 
 ### 6.6 Backend implementation layers (build order — see §9)
 
-1. Graph Service (driver + Cypher/GDS, typed `GraphError`, credential repository, idempotent `devuser` seed).
-2. Service layer (business rules, cold-start, rec orchestration, XAI assembly, auth rules: hash/verify, duplicate/credential errors, token issuance orchestration).
-3. API layer (DRF serializers, register/login/refresh views, custom JWT authentication class, exception handler, URL routing, response envelope; no `DATABASES`, no `migrate`).
+1. Graph Service (driver + Cypher/GDS, typed `GraphError`, username identity repository: idempotent get-or-create `User` by `username` → `userId` via atomic counter, startup C5 `CREATE CONSTRAINT IF NOT EXISTS` + idempotent credential-free `devuser` seed).
+2. Service layer (business rules, cold-start, rec orchestration, XAI assembly, auth rules: username validation per §5.1, get-or-create call, token issuance orchestration — no hashing/verification/credential errors).
+3. API layer (DRF serializers — username-only login serializer, no password field; login/refresh views + register alias; custom JWT authentication class; exception handler; URL routing; response envelope; no `DATABASES`, no `migrate`).
 
 ---
 
@@ -398,8 +408,7 @@ Light mode is explicitly out of scope (PRD §1.5). Responsive within standard we
 
 | Path | Component | Auth | Purpose |
 |---|---|---|---|
-| `/login` | `LoginPage` | Public | Credential login |
-| `/register` | `RegisterPage` | Public | Account registration |
+| `/login` | `LoginPage` | Public | Passwordless username-only login (no password field; first login implicitly creates the account) |
 | `/` (redirect → `/movies`) | — | Protected | Default landing |
 | `/movies` | `CataloguePage` | Protected | Paginated browse + title search + genre filter |
 | `/movies/:movieId` | `MovieDetailPage` | Protected | Detail: title, year, genres, top genome tags, avg rating, rate control |
@@ -426,7 +435,7 @@ Light mode is explicitly out of scope (PRD §1.5). Responsive within standard we
       - `RatingHistoryList` (P) → `RatingRow` (P) with edit/remove
     - `RecommendationsPage` (C) — fetch user-based + item-based recs
       - `RecTabs` (P) · `RecList` (P) → `RecMovieCard` (P) → `XaiExplanation` (P)
-    - `LoginPage` (C) · `RegisterPage` (C) — auth forms (own form state, call auth API)
+    - `LoginPage` (C) — single username field, own form state, calls `POST /auth/login`
   - `Toast` (P) — transient action feedback
 
 ### 7.5 Axios client (single instance, two interceptors)
@@ -442,8 +451,8 @@ Light mode is explicitly out of scope (PRD §1.5). Responsive within standard we
 
 ### 7.7 Per-page specification
 
-**LoginPage / RegisterPage**
-Layout: single centered card, single-column form. Data: `POST /auth/login` | `/auth/register`. State owned: form fields, submit-pending. States: loading (button spinner) · error (inline field + form-level banner) · empty (n/a). Validation: on submit; inline below field; on success store tokens, redirect to intended path or `/movies`. Register duplicate ⇒ `409 CONFLICT` shown form-level.
+**LoginPage** (passwordless — username only)
+Layout: single centered card, single-column form with **one `username` field and no password field**. Copy states it is a dev/demo passwordless login (NFR-6) and that a new username is created automatically on first use. Data: `POST /auth/login` with `{ username }`. State owned: username field, submit-pending. States: loading (button spinner) · error (inline field error only for missing/malformed username → `400 VALIDATION_ERROR`; no "wrong credentials" case exists) · empty (n/a). Validation: client mirrors the §5.1 rule (trimmed, non-empty, ≤64 chars, `[A-Za-z0-9._-]`) shown inline below the field; on success store the access+refresh tokens, redirect to the intended path or `/movies`. There is no register form, no `409 CONFLICT`, and no `401` on this page.
 
 **CataloguePage**
 Layout: header → filter bar (search + genre select) → responsive `MovieGrid` → pagination footer. Data: `GET /movies?page&limit&q&genre`; `GET /genres` for filter options. State owned: `page`, `q`, `genre`, results, meta. Props passed: to `MovieGrid` the `movies` array; to `Pagination` `page/totalPages`; to `GenreFilter` `genres` + selected. States: loading (grid skeleton) · error (banner + retry) · empty ("No movies match" with clear-filters CTA). No CRUD.
@@ -463,7 +472,7 @@ Layout: tab bar (User-based | Item-based) → `RecList` of `RecMovieCard`, each 
 ### 7.8 Frontend implementation layers (build order — see §9)
 
 1. App shell: Vite/Tailwind setup, router, `AuthContext`, Axios client + interceptors, `ProtectedRoute`, `AppLayout`.
-2. Auth pages (Login/Register) — unblock all protected flows.
+2. Auth page (Login — single username field, passwordless) — unblocks all protected flows.
 3. Catalogue + Movie Detail (browse/search/filter/detail + rating CRUD).
 4. Rating History.
 5. Recommendations + XAI rendering.
@@ -474,9 +483,10 @@ Layout: tab bar (User-based | Item-based) → `RecList` of `RecMovieCard`, each 
 
 | Concern | Resolution | Owner |
 |---|---|---|
-| Auth/session | Custom Neo4j-backed auth: credentials on the `User` node (hashed via Django hashers), JWT access+refresh built manually with a `userId` claim (SimpleJWT token classes, no ORM); custom DRF auth class resolves identity from the claim; memory+`localStorage`; Axios injects + transparently refreshes; logout client-side only (§5). No relational DB / `DATABASES` empty / no `migrate` | Frontend `AuthContext`/interceptor + backend Service/Graph Service + custom JWT auth class |
-| Datastore | Neo4j is the **only** backend datastore — catalogue data and credentials both live in the graph; no SQL/SQLite, no Django ORM, no DB volume, no migrations | Graph Service (§2.7, §6.1) |
-| Dev credential | Idempotent backend startup step seeds Neo4j `User` `devuser`/`DevPass123!` (hashed); **dev-only**, flagged for removal/rotation before production (PRD §1.5 out of scope) | Backend startup (§5.1, §10) |
+| Auth/session | **Passwordless username-only** (NFR-6, dev/demo only — NO identity authentication): login takes `{ username }`, Graph Service idempotently get-or-creates the `User` (no credential), Service issues JWT access+refresh built manually with `userId`/`username` claims (SimpleJWT classes, no ORM); custom DRF auth class resolves identity from the token claim on protected routes; memory+`localStorage`; Axios injects + transparently refreshes; logout client-side only (§5). No password fields/hashing/verification. No relational DB / `DATABASES` empty / no `migrate` (SimpleJWT-import apps kept, no tables) | Frontend `AuthContext`/interceptor + backend Service/Graph Service + custom JWT auth class |
+| Datastore | Neo4j is the **only** backend datastore — catalogue data and credential-free `User` identity nodes both live in the graph; no SQL/SQLite, no Django ORM, no DB volume, no migrations | Graph Service (§2.7, §6.1) |
+| Dev account | Idempotent backend startup step seeds a credential-free Neo4j `User` `username='devuser'` (no password/hash) — equivalent to anyone logging in as `devuser`; **dev-only** under the NFR-6 caveat (PRD §1.5/§2.4 out of scope) | Backend startup (§5.1, §10) |
+| Security posture (NFR-6) | Passwordless username-only = no authentication of identity; carried forward verbatim as an explicit dev/demo trade-off; MUST NOT be deployed publicly/production; not silently hardened into credential auth | §2.7, §5, §10 |
 | Error contract consistency | One envelope (§4.1) + closed taxonomy (§4.4); single DRF exception handler; Axios normaliser; no driver text leaks | Backend exception handler + Axios interceptor |
 | Configuration/secrets | All config via env: `NEO4J_URI/USER/PASSWORD`, `DJANGO_SECRET_KEY`, JWT lifetimes, `VITE_API_BASE_URL`; no secrets in source. Production secrets hardening out of scope (PRD §1.5) | Docker Compose env |
 | Service wiring & dependency order | Compose: `backend depends_on neo4j` (healthcheck on Bolt — backend must wait for Neo4j Bolt-ready; no SQL DB to wait on), `frontend depends_on backend`; ETL runner executed once after `neo4j` healthy, before backend serves traffic; `devuser` seed runs at backend startup once Neo4j is reachable | docker-compose.yml |
@@ -500,7 +510,7 @@ Build order follows the dependency graph: graph schema/ETL → algorithms → ba
 | 4 | Service layer | §5.3, §6.1/6.2/6.5; Stage 3 building | `/backend` service layer: rating rule, cold-start `<5`, rec orchestration, XAI assembly, pagination math, typed errors | Incl: all business rules + XAI payload build. Excl: Cypher, DRF views/serializers |
 | 5 | API layer | §4, §5, §7 (contracts); Stage 4 building | `/backend` DRF: serializers, views, JWT auth, exception handler, URL routing, envelope; running backend | Incl: all §7 endpoints, auth enforcement, envelope, error mapping. Excl: business logic, Cypher |
 | 6 | Frontend shell | §4, §5, §7.1–7.6 | `/frontend` Vite/Tailwind, router, `AuthContext`, Axios client+interceptors, `ProtectedRoute`, `AppLayout` | Incl: app skeleton, theme, auth/session plumbing. Excl: feature pages |
-| 7 | Auth pages | §7.7 (Login/Register); Stage 6 | `LoginPage`, `RegisterPage`, auth API integration | Incl: register/login forms + token storage. Excl: catalogue/recs |
+| 7 | Auth page | §7.7 (Login); Stage 6 | `LoginPage` (single username field, passwordless), auth API integration | Incl: username-only login form + token storage. Excl: any password/register UI (none exists); catalogue/recs |
 | 8 | Catalogue + Detail | §7.7; Stages 5,6 | `CataloguePage`, `MovieDetailPage` + children, rating CRUD | Incl: browse/search/filter/detail/rate-update-delete. Excl: history, recs |
 | 9 | Rating History | §7.7; Stages 5,6,8 | `RatingHistoryPage` + children | Incl: history list, inline edit/remove. Excl: recs |
 | 10 | Recommendations + XAI | §4.5, §6.5, §7.7; Stages 5,6 | `RecommendationsPage`, `RecMovieCard`, `XaiExplanation` | Incl: both rec tabs + plain-language XAI. Excl: catalogue/history changes |
@@ -521,7 +531,11 @@ Build order follows the dependency graph: graph schema/ETL → algorithms → ba
 
 ## 10. Design Ambiguities & Assumptions
 
-1. **Neo4j-only credential storage (§2.7, §5, §6):** PRD does not state where auth credentials live relative to the graph. Developer-approved decision: Neo4j is the backend's only datastore — there is no relational DB / SQLite / Django ORM auth; `DATABASES` is empty; the DB-dependent Django apps (`admin`, `auth`, `contenttypes`, `sessions`) are removed; no `migrate`. The `User` node carries `userId` + unique `username` + `passwordHash`; auth (register/login/refresh) is custom against Neo4j; passwords are hashed with Django's `make_password`/`check_password` (no DB required); JWTs are issued/validated via `djangorestframework-simplejwt` token classes constructed manually with a `userId` claim (not the ORM-bound `for_user`); a custom DRF authentication class resolves identity from the token claim. Security note: storing strong, salted one-way password hashes on the graph `User` node is acceptable for this dev scope — PRD §1.5 places production hardening (secrets management, etc.) out of scope. The seeded `devuser` / `DevPass123!` account (created idempotently at backend startup) is a **dev-only** credential, explicitly flagged for removal/rotation before any production use.
+1. **Passwordless username-only auth, no credential storage (§2.7, §5, §6) — PRD-mandated (§1.2 Features 1–2, §1.4, §1.8, §2.4 NFR-6):** Login is passwordless and username-only. There is **no password collected, hashed, stored, or verified**, and **no separate registration endpoint/form** — first username-only login implicitly establishes the account. Neo4j remains the backend's only datastore (`DATABASES` empty, no `migrate`); the SimpleJWT-import Django apps (`contenttypes`, `auth`) are kept solely for the JWT library import, with no tables migrated and no datastore role. The `User` node carries `userId` + unique-where-present `username` only. Auth flow: Service validates the username; Graph Service idempotently get-or-creates the `User` by `username` (`MERGE`, C5 race-safe), allocating `userId` from the existing atomic counter (seeded above the dataset max) on create; Service issues SimpleJWT access+refresh tokens constructed manually with `userId`/`username` claims (never `for_user`); a custom DRF auth class resolves identity from the token claim on protected routes. `POST /auth/register` is retained only as a behavioural alias of login. **SECURITY CAVEAT (NFR-6, developer-accepted):** passwordless = NO authentication of identity — anyone can log in as any username and obtain that user's data. Acceptable **ONLY for local development/demo**; **MUST NOT** be deployed to production, staging, or any publicly accessible environment; downstream sections/writers must not silently harden it into credential auth. The seeded `devuser` account is now a credential-free `User` node (just the username) — equivalent to anyone logging in as `devuser`; dev-only under this caveat.
+
+   **Username validation rule (PRD left to HLD):** `username` required; trim surrounding whitespace; after trim must be non-empty, length 1–64, charset `[A-Za-z0-9._-]`. Failure → `400 VALIDATION_ERROR` (field `username`). Enforced server-side by a DRF serializer (§6.2) and mirrored client-side (§7.7). Login has **no** `AUTHENTICATION_ERROR` (no credential) and **no** `CONFLICT` (idempotent auto-provision); `AUTHENTICATION_ERROR` is reserved for missing/invalid/expired tokens on protected routes (§4.4, §6.3).
+
+   **Dataset users vs login users:** ETL-loaded `User` nodes (from `rating.csv`/`tag.csv`) have only a `userId` and **no `username`** (§2.5) and are not loginable. A username-only login auto-provisions a **new** `User` node with its own fresh `userId` (above the dataset range) — it does **not** retro-link to, claim, or rename any dataset user. The two populations are disjoint; dataset users feed collaborative-filtering signal but are never authenticated. (Consistent with §2.5 ETL mapping, which is unchanged.)
 2. **Cold-start "minimum rating-count threshold" (§6.5):** PRD requires a "reasonable" threshold but gives no value. Assumption: a fixed service-layer constant (excludes thinly-rated movies from Global Top Rated); exact value is an implementation tuning detail within the design constraint.
 3. **High-rating threshold for candidate generation (§6.5):** PRD does not specify what "rated highly" means. Assumption: `rating ≥ 4.0` for both user-based candidate filtering and item-based seed selection; surfaced in the XAI `supportingRatingThreshold`.
 4. **Token storage (§5.1):** PRD mandates client-side logout but not storage medium. Assumption: memory + `localStorage` mirror so SPA survives reload; PRD §1.5 excludes production security hardening, so XSS mitigation beyond React defaults is out of scope.

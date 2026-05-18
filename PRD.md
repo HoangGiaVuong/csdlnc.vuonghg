@@ -8,9 +8,9 @@ A multi-user web application that delivers personalized movie recommendations by
 
 ### 1.2 Features
 
-1. User registration with credentials.
-2. User login issuing a JWT access/refresh token pair.
-3. Authenticated session management (token refresh, logout).
+1. First-time username-only login implicitly establishes the account (no separate registration step; no credentials stored).
+2. Passwordless username-only login issuing a JWT access/refresh token pair (no password; the supplied username identifies the session and is auto-provisioned if new).
+3. Authenticated session management (token refresh, client-side logout).
 4. Browse the movie catalogue with pagination.
 5. Search movies by title.
 6. Filter movies by genre.
@@ -25,16 +25,16 @@ A multi-user web application that delivers personalized movie recommendations by
 
 ### 1.3 User Stories
 
-#### Feature 1 — User Registration
-> **As an** unauthenticated visitor, **I want to** register with a username and password **so that** I get a personal account whose ratings drive my recommendations.
-> **As an** unauthenticated visitor, **I want to** be rejected with a clear message when I submit a duplicate username or a password that fails validation **so that** I can correct the input.
+#### Feature 1 — Implicit Account on First Username-Only Login
+> **As a** first-time visitor, **I want to** enter just a username and be logged in immediately — with my account auto-provisioned on that first login **so that** I have a personal account whose ratings drive my recommendations without a separate registration step.
+> *Note: this is a dev/demo passwordless model — see the Security Caveat in §1.5 and §2.5. There is no credential storage and no separate registration form.*
 
-#### Feature 2 — User Login
-> **As a** registered user, **I want to** log in with my credentials and receive access and refresh tokens **so that** I can use authenticated features.
-> **As a** registered user, **I want to** be shown an error on invalid credentials **so that** I know the login failed and why.
+#### Feature 2 — Passwordless Username-Only Login
+> **As a** user, **I want to** log in by entering only a username (no password) and receive access and refresh tokens **so that** I can use authenticated features. The username identifies the session; if the username is unknown it is auto-provisioned.
+> **As a** user, **I want to** be shown a clear error only when the username is missing or malformed **so that** I can correct the input. *(No identity verification is performed — any well-formed username is accepted; this is an explicit dev/demo trade-off, see §1.5 / §2.5.)*
 
 #### Feature 3 — Session Management
-> **As a** logged-in user, **I want** my access token to be refreshed using my refresh token **so that** my session continues without re-entering credentials.
+> **As a** logged-in user, **I want** my access token to be refreshed using my refresh token **so that** my session continues without re-entering my username.
 > **As a** logged-in user, **I want to** log out **so that** my tokens are discarded on the client and the session ends.
 
 #### Feature 4 — Browse Catalogue
@@ -76,8 +76,8 @@ A multi-user web application that delivers personalized movie recommendations by
 ### 1.4 In-Scope
 
 - All 14 features in §1.2, exposed via a REST API (Django REST Framework) and consumed by a React single-page web app.
-- JWT-based authentication: registration, login, refresh, and client-side logout using `djangorestframework-simplejwt`.
-- User-scoped data: every user sees and mutates only their own ratings; recommendations are computed per authenticated user.
+- Passwordless username-only session: a username-only login issues JWT access/refresh tokens (no password verification) using `djangorestframework-simplejwt`; refresh + client-side logout; the supplied username is auto-provisioned as the user if not already present. JWT (`djangorestframework-simplejwt`) remains the session-token mechanism.
+- User-scoped data: every user sees and mutates only their own ratings; recommendations are computed per logged-in user, keyed by the logged-in username/userId carried in the JWT.
 - Backend three-tier architecture: thin DRF views (HTTP only), fat service layer (business logic), and an isolated Graph Service layer (sole owner of the Neo4j driver and all Cypher).
 - Neo4j graph schema with **unique constraints** on natural keys (`User.userId`, `Movie.movieId`, `Tag.tagId`/`GenomeTag.tagId`) so that lookups exploit index-free adjacency.
 - ETL scripts (`/db_scripts`) using Cypher `LOAD CSV` to ingest the six dataset files into nodes (`User`, `Movie`, `Genre`, `Tag`/`GenomeTag`) and relationships (`RATED`, `HAS_GENRE`, `TAGGED`/`HAS_GENOME_TAG`), constraints created before bulk load.
@@ -96,7 +96,9 @@ A multi-user web application that delivers personalized movie recommendations by
 
 - All automated testing — no unit, integration, E2E, contract, visual-regression, or load tests; no QA or test-coverage deliverables.
 - Mobile applications (iOS/Android) and any native or hybrid mobile client; no mobile-specific responsive optimization beyond standard web breakpoints.
-- Password reset, email verification, account recovery, social/OAuth login, MFA, and user profile editing.
+- **Password-based authentication, credential storage, and identity verification — intentionally OUT OF SCOPE (passwordless by design for this dev/demo).** No passwords are collected, hashed, or stored; the username-only login performs no identity check. Consequently password reset, email verification, account recovery, social/OAuth login, MFA, and user profile editing are also out of scope.
+
+> **SECURITY CAVEAT (developer-accepted trade-off).** The passwordless, username-only login model provides **NO authentication of identity** — anyone can log in as any username and obtain that user's session and data. This is an explicit, developer-accepted simplification acceptable **ONLY for local development and demo**. It **MUST NOT** be used in any production, staging, or publicly accessible deployment. Any non-demo deployment requires real credential-based authentication, which is deliberately excluded from this scope.
 - Server-side token revocation/blacklisting beyond simple-JWT defaults; logout is client-side token disposal only.
 - Roles, permissions, or an admin panel; all authenticated users have identical capabilities. ETL is run by an operator via scripts, not through the app UI.
 - Real-time or incremental retraining of similarity models; recommendations are computed on demand against the graph as loaded — no streaming ingestion or scheduled re-ETL.
@@ -119,7 +121,7 @@ A multi-user web application that delivers personalized movie recommendations by
 | Backend runtime | Python 3.x |
 | Backend framework | Django + Django REST Framework (DRF) |
 | Graph driver | Official `neo4j` Python driver |
-| Authentication | JWT via `djangorestframework-simplejwt` |
+| Session tokens | JWT via `djangorestframework-simplejwt` (passwordless username-only login; no password/credential validation) |
 | Backend validation | DRF Serializers / Pydantic |
 | Frontend framework | React (bootstrapped with Vite) |
 | Frontend styling | Tailwind CSS (dark-mode-first) |
@@ -149,6 +151,7 @@ A multi-user web application that delivers personalized movie recommendations by
 - **Out-of-scope is prohibited.** No downstream section may design for any §1.5 item — in particular, no test/QA artefacts and no mobile design.
 - **Tech stack is locked.** No technology outside §1.6 may be introduced; no version upgrades or substitutions.
 - **In-scope qualities are mandatory.** Three-tier backend separation, isolated Graph Service, unique constraints / index-free adjacency, XAI explanation payloads, dark-mode UI, monorepo layout, and Docker Compose orchestration must each be addressed by at least one downstream section.
+- **Auth model is passwordless username-only.** Downstream design MUST implement username-only JWT token issuance (accept a username, auto-provision the user if absent, issue access/refresh tokens) and MUST NOT introduce password fields, credential validation, password hashing, or a separate registration endpoint/form. JWT (`djangorestframework-simplejwt`) remains the session-token mechanism; refresh and client-side logout are unchanged. The §1.5 / §2.5 Security Caveat must be carried into the design as an explicit dev/demo limitation.
 
 ## 2. Non-Functional Requirements
 
@@ -171,7 +174,11 @@ These are measurable quality attributes and operational constraints that every d
   - **Container memory headroom:** the Neo4j container's total memory limit must accommodate heap + page cache plus operating headroom — a baseline target of at least **5G** total container memory (≈4G for heap + page cache and ≈1G headroom).
 - **NFR-5 — GDS plugin enabled.** The Neo4j service provisioned by Docker Compose must have the **Neo4j Graph Data Science (GDS) plugin installed and enabled** at container startup, since the collaborative-filtering similarity computations (NFR-1, NFR-2) depend on it.
 
-### 2.4 Constraints on Downstream Design Sections
+### 2.4 Security Posture (Developer-Accepted Trade-Off)
 
-- **Non-functional requirements are mandatory.** Every NFR in §2.1–§2.3 must be addressed by at least one downstream section: the data model / graph schema and API design must demonstrate how NFR-1 and NFR-2 are met against the NFR-3 workload, and the deployment / orchestration design must specify the Docker Compose Neo4j configuration satisfying NFR-4 and NFR-5.
+- **NFR-6 — Passwordless dev/demo auth, no identity guarantee.** The application's login is passwordless and username-only by deliberate developer decision. The system performs **no authentication of identity**: any well-formed username is accepted and immediately granted a JWT session for that username (the user is auto-provisioned if new). This provides no protection of one user's data from another. It is an explicit, developer-accepted trade-off acceptable **ONLY for local development and demo** and **MUST NOT** be deployed to production, staging, or any publicly accessible environment. Downstream design and orchestration sections must not silently "harden" this into credential-based auth, nor present it as secure; they must carry this caveat forward verbatim in intent.
+
+### 2.5 Constraints on Downstream Design Sections
+
+- **Non-functional requirements are mandatory.** Every NFR in §2.1–§2.4 must be addressed by at least one downstream section: the data model / graph schema and API design must demonstrate how NFR-1 and NFR-2 are met against the NFR-3 workload; the deployment / orchestration design must specify the Docker Compose Neo4j configuration satisfying NFR-4 and NFR-5; and the authentication design must implement the NFR-6 passwordless username-only model and carry its security caveat forward.
 - **No relaxation of budgets.** No downstream section may weaken the 500 ms p95 budget, reduce the reference workload below MovieLens 1M scale, or omit the GDS plugin or the baseline memory configuration.
