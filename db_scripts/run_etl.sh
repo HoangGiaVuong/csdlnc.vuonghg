@@ -142,17 +142,19 @@ run_phase "Phase 0 — Schema (constraints + indexes)" \
 #   genome_scores.csv  → genome_scores_clean.csv
 # ---------------------------------------------------------------------------
 IMPORT_DIR="/var/lib/neo4j/import"
+SRC_DIR="/datasets-src"
 
 echo ""
 echo "=========================================="
 echo "  CSV sanitisation — RFC-4180 re-encoding (all source CSVs)"
 echo "  Import dir: ${IMPORT_DIR}"
+echo "  Source dir: ${SRC_DIR}"
 echo "=========================================="
 
 # Verify every source CSV is present before starting Python.
 for _src in movie.csv genome_tags.csv link.csv rating.csv tag.csv genome_scores.csv; do
-  if [ ! -f "${IMPORT_DIR}/${_src}" ]; then
-    echo "ERROR: ${IMPORT_DIR}/${_src} not found. Ensure datasets/ is mounted." >&2
+  if [ ! -f "${SRC_DIR}/${_src}" ]; then
+    echo "ERROR: ${SRC_DIR}/${_src} not found. Ensure datasets/ is mounted read-only at ${SRC_DIR}." >&2
     exit 1
   fi
 done
@@ -172,6 +174,7 @@ import os
 import sys
 
 IMPORT_DIR = "/var/lib/neo4j/import"
+SRC_DIR = "/datasets-src"
 
 # List of (source_filename, dest_filename) pairs.
 # All six source CSVs are re-encoded; tag_clean.csv was previously the only
@@ -189,7 +192,7 @@ total_rows = 0
 total_skipped = 0
 
 for src_name, dst_name in FILES:
-    src = os.path.join(IMPORT_DIR, src_name)
+    src = os.path.join(SRC_DIR, src_name)
     dst = os.path.join(IMPORT_DIR, dst_name)
     tmp = dst + ".tmp"
 

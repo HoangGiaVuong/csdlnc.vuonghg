@@ -40,10 +40,9 @@ services:
       NEO4J_db_import_csv_legacy__quote__escaping: "false"
 
     volumes:
-      # datasets/ mounted read-write into the Neo4j import directory (HLD §1.5, §3.2)
-      # (:ro removed — Neo4j entrypoint runs chown over this directory at startup;
-      #  a read-only mount causes chown to fail with EROFS and the container to abort.)
-      - ./datasets:/var/lib/neo4j/import
+      # Named volume for the Neo4j import directory — entrypoint can chown this freely
+      # without propagating ownership changes to the host ./datasets folder.
+      - neo4j_import:/var/lib/neo4j/import
       # Persistent data volume so the graph survives container restarts
       - neo4j_data:/data
       - neo4j_logs:/logs
@@ -96,10 +95,12 @@ services:
       NEO4J_USER: "${NEO4J_USER:-neo4j}"
       NEO4J_PASSWORD: "${NEO4J_PASSWORD:-changeme}"
     volumes:
-      # Scripts read-only; datasets read-write (same mount as in neo4j, import-relative paths)
-      # (:ro removed from datasets — neo4j:5 image entrypoint chown requires write permission)
+      # Scripts read-only
       - ./db_scripts:/db_scripts:ro
-      - ./datasets:/var/lib/neo4j/import
+      # Host datasets mounted read-only — run_etl.sh sanitiser reads raw CSVs from /datasets-src
+      - ./datasets:/datasets-src:ro
+      # Shared named volume — sanitiser writes *_clean.csv here; neo4j service reads them via LOAD CSV
+      - neo4j_import:/var/lib/neo4j/import
     command: ["/bin/bash", "/db_scripts/run_etl.sh"]
     user: root
     # Do not restart on success; retry once on transient failure
@@ -154,3 +155,4 @@ services:
 volumes:
   neo4j_data:
   neo4j_logs:
+  neo4j_import:
