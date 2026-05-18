@@ -34,6 +34,8 @@ has not yet seen.
 | `$minOverlap` | int | Minimum co-rated movies for a peer to be considered (filters noise peers) | 3 |
 | `$topK` | int | Max peers to retain after Jaccard ranking, before expanding to candidates (prevents join explosion) | 50 |
 | `$limit` | int | Max recommendations to return; must not exceed 100 (HLD §4.2) | 20 |
+| `$maxSeeds` | int | Max high-rated movies from the user selected as seeds for peer discovery, capped to the most-recently rated subset. Prevents super-node join explosion for users with large rating histories (e.g. 506 ratings). Applied **before** any co-rater expansion. | 30 |
+| `$perNodeDegreeCap` | int | Global safety cap applied after the second-hop (`peer → candidate`) expansion. Total intermediate rows are limited to `$topK × $perNodeDegreeCap` before aggregation. Does not change ranking semantics because aggregation immediately follows. Protects against memory blowup when the top-K peers are themselves heavy raters. | 200 |
 
 ### RETURN columns
 
@@ -81,12 +83,19 @@ When all rawScores are equal (single candidate or all tied), `normScore = 0.0`.
 ### Performance tactics
 
 - Opens with `NodeUniqueIndexSeek` on `User.userId` (constraint C1 — O(1)).
-- First-hop filter: `r1.rating >= $minRating` prunes the traversal before peer
-  discovery.
-- Aggregation to `(peer, overlap)` before any second-hop expansion — this is the
-  critical anti-join-explosion step.
+- **Seed cap (new):** selects only the `$maxSeeds` most-recently high-rated movies
+  `ORDER BY r_seed.timestamp DESC LIMIT $maxSeeds` **before** expanding to co-raters.
+  This is the primary fix for the memory blowup: a user with 506 ratings was previously
+  expanding all 506 movies to co-raters before any aggregation; now at most 30 seeds are
+  expanded.
+- Peer discovery uses `UNWIND seedMovies AS sharedMovie` (not a multi-hop `MATCH`)
+  so seed-to-co-rater expansion runs over the bounded seed list, not all rated movies.
+- Aggregation to `(peer, overlap)` before any second-hop expansion — anti-explosion step.
 - `ORDER BY jaccardSim DESC LIMIT $topK` applied before expanding to candidates —
   bounds second-hop fan-out to K peers maximum.
+- **Degree cap (new):** `LIMIT ($topK * $perNodeDegreeCap)` applied immediately after
+  the second hop, before aggregation. Bounds total intermediate rows to
+  `$topK × $perNodeDegreeCap` (e.g. 50 × 200 = 10 000) regardless of peer rating volume.
 - Second-hop scoped to `pr2.rating >= $minRating` only.
 - Seen-item exclusion via `NOT candidate.movieId IN myRatedIds` (set collected once).
 - XAI fields assembled in the same traversal — single round trip (NFR-1).
@@ -193,6 +202,7 @@ already rated.
 | `$topSeeds` | int | Max seed movies to expand from (super-node cap) | 20 |
 | `$topK` | int | Max candidates to retain per seed before combining | 100 |
 | `$limit` | int | Max recommendations to return; must not exceed 100 | 20 |
+| `$perSeedCoRaterCap` | int | Maximum `(coRater, candidate)` rows kept **per seed** immediately after the Step 3 co-rater/candidate MATCH+WHERE and **before** the `count(DISTINCT coRater)` aggregation. Rows are ordered by `c2.rating DESC` so the highest-quality co-rater signals are retained when the cap fires. Prevents the intermediate row explosion caused by popular seed movies with thousands of co-raters (e.g. 20 seeds × uncapped co-raters → millions of pre-aggregation rows → MemoryPoolOutOfMemoryError). Maximum pre-aggregation rows = `$topSeeds × $perSeedCoRaterCap` = 20 × 500 = 10 000. | 500 |
 
 ### RETURN columns
 
@@ -258,6 +268,12 @@ normScore = (combined - min) / (max - min)
 - Opens with `NodeUniqueIndexSeek` on `User.userId` (C1).
 - Seed set capped to `$topSeeds` most-recently rated movies — bounds first-hop
   expansion.
+- **Per-seed co-rater cap (new):** immediately after the Step 3 co-rater/candidate
+  MATCH+WHERE, `ORDER BY c2.rating DESC LIMIT $perSeedCoRaterCap` caps intermediate
+  rows **before** `count(DISTINCT coRater)`. This is the fix for the MemoryPoolOutOfMemoryError:
+  without this cap a popular seed with thousands of co-raters × their candidates
+  produces millions of pre-aggregation rows; with the cap, rows are bounded to
+  `$perSeedCoRaterCap` per seed = 500 max.
 - Co-rater traversal aggregated to `(seed, candidate, sharedRaterCount)` before
   tag-genome join — prevents join explosion in the co-rater dimension.
 - Per-seed candidate list pruned to `$topK` by `sharedRaterCount` before tag-genome

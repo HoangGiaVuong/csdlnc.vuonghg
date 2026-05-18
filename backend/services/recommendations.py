@@ -41,11 +41,14 @@ COLD_START_THRESHOLD: int = 5
 UB_MIN_RATING: float = 4.0
 UB_MIN_OVERLAP: int = 3
 UB_TOP_K: int = 50
+UB_MAX_SEEDS: int = 30
+UB_PER_NODE_DEGREE_CAP: int = 200
 
 # Item-based CF defaults
 IB_MIN_RATING: float = 4.0
 IB_TOP_SEEDS: int = 20
 IB_TOP_K: int = 100
+IB_PER_SEED_CO_RATER_CAP: int = 500
 
 # Global top-rated cold-start defaults
 GTR_MIN_RATING_COUNT: int = 50
@@ -136,6 +139,8 @@ class RecommendationService:
                 min_overlap=UB_MIN_OVERLAP,
                 top_k=UB_TOP_K,
                 limit=limit,
+                max_seeds=UB_MAX_SEEDS,
+                per_node_degree_cap=UB_PER_NODE_DEGREE_CAP,
             )
             return [self._assemble_user_based(row) for row in rows]
 
@@ -173,6 +178,7 @@ class RecommendationService:
             top_seeds=IB_TOP_SEEDS,
             top_k=IB_TOP_K,
             limit=limit,
+            per_seed_co_rater_cap=IB_PER_SEED_CO_RATER_CAP,
         )
         return [self._assemble_item_based(row) for row in rows]
 

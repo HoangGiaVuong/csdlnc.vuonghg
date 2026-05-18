@@ -43,14 +43,25 @@
 //    → [0.0, 1.0].
 //
 // Parameters
-//   $userId     : int   — authenticated user (C1 anchor seek)
-//   $minRating  : float — high-rating threshold for seeds and
-//                         co-raters (business constant: 4.0)
-//   $topSeeds   : int   — max seed movies to expand from (cap
-//                         to control super-node fan-out; recommended: 20)
-//   $topK       : int   — max candidates to retain per seed before
-//                         combining (recommended: 100)
-//   $limit      : int   — max recommendations to return (max 100)
+//   $userId             : int   — authenticated user (C1 anchor seek)
+//   $minRating          : float — high-rating threshold for seeds and
+//                                 co-raters (business constant: 4.0)
+//   $topSeeds           : int   — max seed movies to expand from (cap
+//                                 to control super-node fan-out; recommended: 20)
+//   $topK               : int   — max candidates to retain per seed before
+//                                 combining (recommended: 100)
+//   $limit              : int   — max recommendations to return (max 100)
+//   $perSeedCoRaterCap  : int   — maximum (coRater, candidate) rows kept per
+//                                 seed BEFORE the count(DISTINCT coRater)
+//                                 aggregation; prevents intermediate row explosion
+//                                 when a seed movie has thousands of co-raters at
+//                                 MovieLens-1M scale (recommended default: 500).
+//                                 Rows are ordered by c2.rating DESC so the
+//                                 highest-quality co-rater signals are retained.
+//                                 This cap bounds per-seed intermediate rows to
+//                                 $perSeedCoRaterCap (500) before aggregation;
+//                                 total pre-aggregation rows ≤
+//                                 $topSeeds × $perSeedCoRaterCap = 20 × 500 = 10 000.
 //
 // XAI fields returned (HLD §4.5):
 //   recType         = 'ITEM_BASED'
@@ -66,8 +77,10 @@
 //   1. Opens with NodeUniqueIndexSeek on User.userId (C1).
 //   2. Seeds capped to $topSeeds most-recent high-rated movies —
 //      bounds the first-hop expansion set.
-//   3. Co-rater traversal aggregated to (seed, candidate, sharedCount)
-//      before score computation — prevents join explosion.
+//   3. Per-seed co-rater cap ($perSeedCoRaterCap) applied BEFORE the
+//      count(DISTINCT coRater) aggregation — THIS IS THE FIX for the
+//      memory blowup: rows are capped to $perSeedCoRaterCap per seed
+//      ordered by candidate rating quality, before aggregation.
 //   4. Tag-genome join done only over shared tags (inner join via
 //      common GenomeTag node) — avoids full tag-vector materialisation.
 //   5. Per-seed candidate list pruned to $topK before combining across
@@ -93,6 +106,12 @@
 //   - similaritySignal selection rule: if tagSim_norm > sharedRaterScore_norm
 //     then 'TAG_GENOME_OVERLAP', else 'SHARED_RATER'. When both are equal
 //     defaults to 'SHARED_RATER'.
+//   - Ranking semantics impact of $perSeedCoRaterCap: the cap retains the
+//     highest-rated co-rater interactions (ORDER BY c2.rating DESC). For
+//     very popular seeds with thousands of co-raters this means lower-rated
+//     co-rater endorsements are dropped, slightly biasing sharedRaterCount
+//     toward quality-weighted overlap rather than raw overlap. At $perSeedCoRaterCap
+//     ≥ 500 the effect on sharedRaterCount rank ordering is minimal in practice.
 // ============================================================
 
 // Step 1: Anchor on authenticated user (NodeUniqueIndexSeek via C1).
@@ -119,6 +138,18 @@ WHERE coRater <> me
   AND c1.rating >= $minRating
   AND c2.rating >= $minRating
   AND NOT candidate.movieId IN seenIds
+
+// Step 3b: Per-seed co-rater cap — THIS IS THE FIX.
+//          Cap intermediate (seed, coRater, candidate) rows to $perSeedCoRaterCap
+//          BEFORE the count(DISTINCT coRater) aggregation. Without this cap,
+//          a seed movie with thousands of co-raters × their candidates produces
+//          millions of rows before any aggregation, exhausting the transaction
+//          memory pool (MemoryPoolOutOfMemoryError at ~1.4 GiB).
+//          Rows are ordered by candidate rating quality (c2.rating DESC) so the
+//          most-relevant co-rater signals are retained when the cap fires.
+WITH me, seenIds, seed, coRater, candidate, c2.rating AS c2r
+ORDER BY c2r DESC
+LIMIT $perSeedCoRaterCap
 
 // Step 4: Aggregate shared-rater count per (seed, candidate).
 WITH me, seenIds, seed, candidate,

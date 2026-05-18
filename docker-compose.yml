@@ -34,6 +34,11 @@ services:
       NEO4J_server_memory_heap_max__size: "2G"
       NEO4J_server_memory_pagecache_size: "2G"
 
+      # Defence-in-depth: cap total per-transaction memory to guard against CF fan-out.
+      # Neo4j 5 maps NEO4J_dbms_memory_transaction_total_max → dbms.memory.transaction.total.max.
+      # heap 2G + pagecache 2G + txn 2G fits within the 5G container limit with OS headroom.
+      NEO4J_dbms_memory_transaction_total_max: "2G"
+
       # ETL fix: disable legacy backslash quote escaping so LOAD CSV uses strict RFC-4180.
       # Neo4j 5 key: db.import.csv.legacy_quote_escaping
       # Encoding: NEO4J_ prefix, dots→_, underscores doubled → NEO4J_db_import_csv_legacy__quote__escaping

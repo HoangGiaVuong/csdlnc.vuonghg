@@ -210,3 +210,64 @@ STATIC_URL = "/static/"
 
 # Default auto field
 DEFAULT_AUTO_FIELD = "django.db.models.BigAutoField"
+
+
+# ---------------------------------------------------------------------------
+# Logging — route graph/services app loggers to stdout at INFO so that
+# recommendation query-timing lines (logger.info in graph/repositories.py)
+# appear in `docker compose logs backend`.  Django and neo4j driver stay at
+# WARNING to avoid noise.
+#
+# DJANGO_LOG_LEVEL env (default INFO) controls the graph/services level only.
+# ---------------------------------------------------------------------------
+_app_log_level: str = os.environ.get("DJANGO_LOG_LEVEL", "INFO").upper()
+
+LOGGING: dict = {
+    "version": 1,
+    "disable_existing_loggers": False,
+    "formatters": {
+        "concise": {
+            "format": "%(asctime)s %(levelname)s %(name)s %(message)s",
+            "datefmt": "%Y-%m-%dT%H:%M:%S",
+        },
+    },
+    "handlers": {
+        "console": {
+            "class": "logging.StreamHandler",
+            "stream": "ext://sys.stdout",
+            "formatter": "concise",
+            "level": "INFO",
+        },
+    },
+    "loggers": {
+        # Application loggers — recommendation timing INFO lines surface here
+        "graph": {
+            "handlers": ["console"],
+            "level": _app_log_level,
+            "propagate": False,
+        },
+        "services": {
+            "handlers": ["console"],
+            "level": _app_log_level,
+            "propagate": False,
+        },
+        # Django framework — WARNING only; no request-level spam
+        "django": {
+            "handlers": ["console"],
+            "level": "WARNING",
+            "propagate": False,
+        },
+        # Neo4j driver — WARNING only; no internal protocol chatter
+        "neo4j": {
+            "handlers": ["console"],
+            "level": "WARNING",
+            "propagate": False,
+        },
+        # urllib3 used by neo4j driver — suppress INFO/DEBUG noise
+        "urllib3": {
+            "handlers": ["console"],
+            "level": "WARNING",
+            "propagate": False,
+        },
+    },
+}

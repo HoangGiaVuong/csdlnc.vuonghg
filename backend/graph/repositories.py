@@ -36,6 +36,7 @@ Public API surface (consumed exclusively by the Service layer):
 from __future__ import annotations
 
 import logging
+import time
 from typing import Any
 
 from neo4j.exceptions import ConstraintError, Neo4jError, ServiceUnavailable
@@ -624,6 +625,8 @@ class RecommendationRepository:
         min_overlap: int,
         top_k: int,
         limit: int,
+        max_seeds: int = 30,
+        per_node_degree_cap: int = 200,
     ) -> list[dict[str, Any]]:
         """
         User-based CF (Jaccard / friend-of-friend).
@@ -631,6 +634,9 @@ class RecommendationRepository:
         Returns list of dicts with keys:
           movieId, title, year, similarityScore, neighbourCount,
           recType, similaritySignal, supportingRatingThreshold, sourceMovie
+
+        Parameters max_seeds and per_node_degree_cap bound the CF fan-out
+        to prevent memory blowup on high-degree nodes (diagnostic fix).
         """
         _cypher = QUERY_USER_BASED_CF
         _params = {
@@ -639,13 +645,24 @@ class RecommendationRepository:
             "minOverlap": min_overlap,
             "topK": top_k,
             "limit": limit,
+            "maxSeeds": max_seeds,
+            "perNodeDegreeCap": per_node_degree_cap,
         }
 
         def _work(tx):
             result = tx.run(_cypher, **_params)
             return [record.data() for record in result]
 
-        return _safe_read(_work)
+        _t0 = time.perf_counter()
+        rows = _safe_read(_work)
+        elapsed_ms = (time.perf_counter() - _t0) * 1000
+        logger.info(
+            "recommendation query timing: type=user_based userId=%s rows=%d elapsed_ms=%.1f",
+            user_id,
+            len(rows),
+            elapsed_ms,
+        )
+        return rows
 
     def global_top_rated(
         self,
@@ -686,6 +703,7 @@ class RecommendationRepository:
         top_seeds: int,
         top_k: int,
         limit: int,
+        per_seed_co_rater_cap: int = 500,
     ) -> list[dict[str, Any]]:
         """
         Item-based CF (shared-rater + tag-genome cosine).
@@ -694,6 +712,9 @@ class RecommendationRepository:
           movieId, title, year, similarityScore, recType, similaritySignal,
           sourceMovie (dict {movieId, title}), neighbourCount,
           supportingRatingThreshold
+
+        Parameter per_seed_co_rater_cap bounds the co-rater expansion per seed
+        movie to prevent memory blowup on popular titles (diagnostic fix).
         """
         _cypher = QUERY_ITEM_BASED_CF
         _params = {
@@ -702,10 +723,20 @@ class RecommendationRepository:
             "topSeeds": top_seeds,
             "topK": top_k,
             "limit": limit,
+            "perSeedCoRaterCap": per_seed_co_rater_cap,
         }
 
         def _work(tx):
             result = tx.run(_cypher, **_params)
             return [record.data() for record in result]
 
-        return _safe_read(_work)
+        _t0 = time.perf_counter()
+        rows = _safe_read(_work)
+        elapsed_ms = (time.perf_counter() - _t0) * 1000
+        logger.info(
+            "recommendation query timing: type=item_based userId=%s rows=%d elapsed_ms=%.1f",
+            user_id,
+            len(rows),
+            elapsed_ms,
+        )
+        return rows
