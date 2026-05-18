@@ -3,9 +3,10 @@ Service layer (HLD §6.1, Stage 4).
 
 This package owns all business logic:
   - Typed application error classes (ValidationError, NotFoundError,
-    ConflictError, AuthorizationError)
-  - MovieService    — paginated catalogue browse, genre list, movie detail
-  - RatingService   — create/update/delete rating, paginated rating history
+    ConflictError, AuthorizationError, AuthenticationError)
+  - AuthService         — register, authenticate (Neo4j-only, no ORM)
+  - MovieService        — paginated catalogue browse, genre list, movie detail
+  - RatingService       — create/update/delete rating, paginated rating history
   - RecommendationService — user-based CF + cold-start fallback, item-based CF,
                             XAI assembly (HLD §4.5, §6.5)
 
@@ -18,7 +19,9 @@ Layer contract:
   - Service raises typed application errors for business-rule violations.
 """
 
+from services.auth import AuthService
 from services.errors import (
+    AuthenticationError,
     AuthorizationError,
     ConflictError,
     NotFoundError,
@@ -29,6 +32,8 @@ from services.ratings import RatingService
 from services.recommendations import RecommendationService
 
 __all__ = [
+    "AuthService",
+    "AuthenticationError",
     "AuthorizationError",
     "ConflictError",
     "NotFoundError",

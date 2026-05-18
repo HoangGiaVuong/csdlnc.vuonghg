@@ -20,14 +20,13 @@ Route classification (HLD §5.4):
     GET   recommendations/user-based/
     GET   recommendations/item-based/
 
-Token refresh is handled by SimpleJWT's built-in TokenRefreshView.
-Errors from TokenRefreshView are re-enveloped by the custom exception handler.
+Token refresh is handled by a custom TokenRefreshView (no ORM).
+Errors from that view are enveloped by the custom exception handler.
 """
 
 from django.urls import path
-from rest_framework_simplejwt.views import TokenRefreshView
 
-from api.views.auth import LoginView, RegisterView
+from api.views.auth import LoginView, RegisterView, TokenRefreshView
 from api.views.movies import GenreListView, MovieDetailView, MovieListView
 from api.views.ratings import RatingDetailView, RatingsView
 from api.views.recommendations import ItemBasedRecommendationsView, UserBasedRecommendationsView
@@ -38,7 +37,6 @@ urlpatterns = [
     # -----------------------------------------------------------------------
     path("auth/register/", RegisterView.as_view(), name="auth-register"),
     path("auth/login/", LoginView.as_view(), name="auth-login"),
-    # simplejwt TokenRefreshView — public; accepts {"refresh": "..."} body
     path("auth/refresh/", TokenRefreshView.as_view(), name="auth-refresh"),
 
     # -----------------------------------------------------------------------

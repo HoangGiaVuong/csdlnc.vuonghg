@@ -1,58 +1,73 @@
 """
-Authentication views (HLD §5.4, §7.2).
+Authentication views — Neo4j-only, no Django ORM (HLD §5, §6.1).
 
-Public endpoints — AllowAny permission:
-  POST /api/v1/auth/register  — create Django user + Neo4j User node
-  POST /api/v1/auth/login     — issue JWT access + refresh pair
-  POST /api/v1/auth/refresh   — exchange refresh → new access (SimpleJWT built-in)
+Public endpoints (AllowAny):
+  POST /api/v1/auth/register/  — register a new account into Neo4j
+  POST /api/v1/auth/login/     — issue JWT access + refresh pair
+  POST /api/v1/auth/refresh/   — exchange refresh token for a new access token
 
-Logout is client-side only (PRD §1.5 out-of-scope); no server endpoint exists.
+No Django auth, no ORM, no for_user().  JWT tokens are constructed manually
+with a custom `userId` claim via SimpleJWT token classes.
 
-userId-from-token contract (HLD §5.3):
-  Registration allocates a new userId (Django user PK).  On success the
-  Neo4j User node is MERGE-d by that same userId so graph queries can anchor
-  on it (HLD §2.7).
+Frontend contract (must not change):
+  Login 200:   { "data": { "access": str, "refresh": str, "userId": int } }
+  Register 201: { "data": { "userId": int, "username": str } }
+  Refresh 200: { "data": { "access": str } }
 
-Neo4j User node creation on registration:
-  This view calls graph.repositories.UserRepository.ensure_user_node(user_id)
-  — a thin write that MERGE-s (User {userId: $userId}) in Neo4j.
-  See AMBIGUITY NOTE in the summary: Stage 3 does not expose a dedicated
-  UserRepository.ensure_user_node() method; we implement the minimal
-  create-or-merge inline via the graph driver through a thin helper in
-  api/graph_helpers.py to avoid adding business logic in the view.
+Error contract (HLD §4.4):
+  400 VALIDATION_ERROR       — missing/invalid fields
+  401 AUTHENTICATION_ERROR   — bad credentials or invalid/expired token
+  409 CONFLICT               — duplicate username on register
+  500 SERVER_ERROR           — graph or other internal failure
 """
 
 from __future__ import annotations
 
 import logging
 
-from django.contrib.auth import authenticate
-from django.contrib.auth.models import User
 from rest_framework import status
-from rest_framework.exceptions import AuthenticationFailed
 from rest_framework.permissions import AllowAny
 from rest_framework.request import Request
 from rest_framework.response import Response
 from rest_framework.views import APIView
+from rest_framework_simplejwt.exceptions import TokenError
 from rest_framework_simplejwt.tokens import RefreshToken
 
-from api.graph_helpers import ensure_neo4j_user_node
-from api.serializers import LoginSerializer, RegisterSerializer
-from services.errors import ConflictError
+from api.serializers import LoginSerializer, RefreshTokenSerializer, RegisterSerializer
+from services.auth import AuthService
+from services.errors import AuthenticationError, ConflictError
 
 logger = logging.getLogger(__name__)
 
 
+def _build_token_pair(user_id: int) -> tuple[str, str]:
+    """
+    Construct a SimpleJWT access + refresh pair carrying a custom `userId` claim.
+
+    Uses RefreshToken() (not RefreshToken.for_user) — no ORM lookup.
+    The `userId` claim is injected into BOTH the refresh token payload AND
+    the access token payload so that:
+      - The refresh endpoint can propagate userId into newly issued access tokens.
+      - The custom auth class can extract userId from the access token.
+
+    Returns (access_str, refresh_str).
+    """
+    refresh = RefreshToken()
+    refresh["userId"] = user_id
+    access = refresh.access_token
+    # access_token inherits the refresh payload; userId is already present.
+    return str(access), str(refresh)
+
+
 class RegisterView(APIView):
     """
-    POST /api/v1/auth/register
+    POST /api/v1/auth/register/
 
-    Creates a Django auth user (credential storage) and MERGE-s the matching
-    Neo4j User node (HLD §2.7).
+    Creates a Neo4j User node with a hashed password via AuthService.
 
     Request body: { "username": str, "password": str }
     Success (201): { "data": { "userId": int, "username": str } }
-    Errors: 400 VALIDATION_ERROR, 409 CONFLICT
+    Errors: 400 VALIDATION_ERROR, 409 CONFLICT, 500 SERVER_ERROR
     """
 
     permission_classes = [AllowAny]
@@ -64,32 +79,25 @@ class RegisterView(APIView):
         username: str = serializer.validated_data["username"]
         password: str = serializer.validated_data["password"]
 
-        # Check for duplicate username — raise ConflictError so the exception
-        # handler maps it to 409 CONFLICT (§4.4).
-        if User.objects.filter(username=username).exists():
-            raise ConflictError(
-                f"Username '{username}' is already taken."
-            )
+        # AuthService hashes the password, calls CredentialRepository,
+        # maps GraphDuplicateUsernameError → ConflictError.
+        result = AuthService().register(username=username, password=password)
 
-        # Create the Django auth user (credentials in Django, HLD §2.7)
-        user = User.objects.create_user(username=username, password=password)
-
-        # MERGE the Neo4j User node by userId (HLD §2.7, §5.3)
-        ensure_neo4j_user_node(user_id=user.pk)
-
-        logger.info("Registered new user: id=%d username=%s", user.pk, username)
-
-        return Response(
-            {"data": {"userId": user.pk, "username": user.username}},
-            status=status.HTTP_201_CREATED,
+        logger.info(
+            "Registration successful: userId=%d username=%s",
+            result["userId"],
+            result["username"],
         )
+
+        return Response({"data": result}, status=status.HTTP_201_CREATED)
 
 
 class LoginView(APIView):
     """
-    POST /api/v1/auth/login
+    POST /api/v1/auth/login/
 
-    Validates credentials and issues a JWT access + refresh token pair.
+    Authenticates credentials via AuthService (Neo4j lookup + hash verification)
+    and issues a manually-constructed JWT access + refresh pair.
 
     Request body: { "username": str, "password": str }
     Success (200): { "data": { "access": str, "refresh": str, "userId": int } }
@@ -105,24 +113,64 @@ class LoginView(APIView):
         username: str = serializer.validated_data["username"]
         password: str = serializer.validated_data["password"]
 
-        # authenticate() returns None on bad credentials
-        user = authenticate(request=request, username=username, password=password)
-        if user is None:
-            # Raise DRF AuthenticationFailed → handled as 401 AUTHENTICATION_ERROR
-            from rest_framework.exceptions import AuthenticationFailed
-            raise AuthenticationFailed("Invalid username or password.")
+        # AuthService raises AuthenticationError on bad credentials (same error
+        # for unknown username and wrong password — prevents user enumeration).
+        auth_result = AuthService().authenticate(username=username, password=password)
+        user_id: int = auth_result["userId"]
 
-        # Issue a JWT pair via simplejwt
-        refresh = RefreshToken.for_user(user)
-        access = refresh.access_token
+        access_str, refresh_str = _build_token_pair(user_id)
 
         return Response(
             {
                 "data": {
-                    "access": str(access),
-                    "refresh": str(refresh),
-                    "userId": user.pk,
+                    "access": access_str,
+                    "refresh": refresh_str,
+                    "userId": user_id,
                 }
             },
+            status=status.HTTP_200_OK,
+        )
+
+
+class TokenRefreshView(APIView):
+    """
+    POST /api/v1/auth/refresh/
+
+    Exchanges a valid refresh token for a new access token, preserving the
+    `userId` claim.  No ORM lookup — identity is carried entirely in the token.
+
+    Request body: { "refresh": str }
+    Success (200): { "data": { "access": str } }
+    Errors: 400 VALIDATION_ERROR, 401 AUTHENTICATION_ERROR
+    """
+
+    permission_classes = [AllowAny]
+
+    def post(self, request: Request) -> Response:
+        serializer = RefreshTokenSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+
+        raw_refresh: str = serializer.validated_data["refresh"]
+
+        try:
+            refresh = RefreshToken(raw_refresh)
+        except TokenError as exc:
+            # Invalid, expired, or tampered refresh token.
+            # Raise AuthenticationError so the exception handler maps it to
+            # 401 AUTHENTICATION_ERROR (HLD §4.4).
+            raise AuthenticationError("Refresh token is invalid or expired.") from exc
+
+        user_id = refresh.get("userId")
+        if user_id is None:
+            raise AuthenticationError(
+                "Refresh token payload is missing the required userId claim."
+            )
+
+        # Issue a new access token preserving the userId claim.
+        new_access = refresh.access_token
+        # access_token inherits the refresh payload; userId is already present.
+
+        return Response(
+            {"data": {"access": str(new_access)}},
             status=status.HTTP_200_OK,
         )

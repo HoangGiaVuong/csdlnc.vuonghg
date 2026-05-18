@@ -21,3 +21,13 @@ class GraphQueryError(GraphError):
 
 class EntityNotFoundError(GraphError):
     """A requested node (Movie, User, etc.) does not exist in the graph."""
+
+
+class GraphDuplicateUsernameError(GraphError):
+    """
+    A User node with the same username already exists.
+
+    Raised by CredentialRepository.create_user_account when Neo4j rejects
+    the write due to the C5 UNIQUE constraint on User.username.
+    The Service layer maps this to ConflictError → HTTP 409 CONFLICT.
+    """

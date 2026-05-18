@@ -1,10 +1,20 @@
 """
 Django settings for the Movie Recommendation System backend.
 
-Configuration is driven entirely by environment variables (HLD §8, .env.example).
+Neo4j-only architecture (HLD §2.7, §5, §6.1, §8):
+  - No relational database, no SQLite, no Django ORM.
+  - DATABASES is empty — Django will not attempt any SQL connection.
+  - DB-dependent apps (admin, auth, contenttypes, sessions) are removed.
+  - No migrate step is needed or valid.
+  - Credentials live on Neo4j User nodes (hashed via Django password hashers,
+    which need only SECRET_KEY and PASSWORD_HASHERS — no DB required).
+  - JWT tokens are issued manually via SimpleJWT token classes with a custom
+    `userId` claim; validated by a custom DRF auth class (api.authentication).
+
+Configuration is driven entirely by environment variables (.env.example).
 No secrets appear in source.
 
-Variables consumed (from .env.example):
+Variables consumed:
   NEO4J_URI           — bolt://neo4j:7687
   NEO4J_USER          — neo4j
   NEO4J_PASSWORD      — <secret>
@@ -37,9 +47,30 @@ ALLOWED_HOSTS: list[str] = os.environ.get("DJANGO_ALLOWED_HOSTS", "*").split(","
 
 
 # ---------------------------------------------------------------------------
-# Installed apps
+# Installed apps — DB-dependent apps minimised (HLD §6.1, §10)
+#
+# django.contrib.contenttypes and django.contrib.auth are REGISTERED here
+# solely to satisfy rest_framework_simplejwt's import graph: simplejwt/models.py
+# performs a top-level `from django.contrib.auth import models` which
+# transitively imports contenttypes.  Without registration django.setup()
+# raises RuntimeError at startup.  These two apps are NEVER migrated, never
+# queried, and produce no SQL traffic — DATABASES stays empty.
+# contenttypes must appear BEFORE auth (auth depends on contenttypes).
+#
+# Removed (no use case here):
+#   django.contrib.admin
+#   django.contrib.sessions
+#   rest_framework_simplejwt.token_blacklist
+#
+# Kept:
+#   rest_framework         ← DRF; no DB requirement
+#   rest_framework_simplejwt  ← JWT library; token classes used manually
+#                               (no for_user, no blacklist, no ORM queries)
+#   graph.apps.GraphConfig ← neo4j driver lifecycle
+#   api.apps.ApiConfig     ← views, serializers, authentication class
 # ---------------------------------------------------------------------------
 INSTALLED_APPS: list[str] = [
+    # Required to satisfy simplejwt's import graph (no DB use; contenttypes first)
     "django.contrib.contenttypes",
     "django.contrib.auth",
     # Third-party
@@ -52,7 +83,7 @@ INSTALLED_APPS: list[str] = [
 
 
 # ---------------------------------------------------------------------------
-# Middleware
+# Middleware — session/auth/message middleware removed (no DB, no sessions)
 # ---------------------------------------------------------------------------
 MIDDLEWARE: list[str] = [
     "django.middleware.security.SecurityMiddleware",
@@ -69,16 +100,26 @@ ASGI_APPLICATION = "config.asgi.application"
 
 
 # ---------------------------------------------------------------------------
-# Database — Django ORM not used for application data (graph is in Neo4j).
-# A minimal SQLite database is configured so Django's auth machinery and
-# SimpleJWT can persist users and tokens without requiring a Postgres service.
+# Database — EMPTY: Neo4j is the only datastore (HLD §2.7, §6.1, §8)
+#
+# Django will not attempt any SQL connection.  `python manage.py check`
+# and gunicorn start without a DB.  No `migrate` is needed or valid.
 # ---------------------------------------------------------------------------
-DATABASES = {
-    "default": {
-        "ENGINE": "django.db.backends.sqlite3",
-        "NAME": BASE_DIR / "db.sqlite3",
-    }
-}
+DATABASES: dict = {}
+
+
+# ---------------------------------------------------------------------------
+# Password hashers — Django's default PBKDF2-SHA256 hasher.
+#
+# make_password() and check_password() use these hashers and require only
+# SECRET_KEY — no database is needed.  Passwords are stored as salted
+# one-way hashes on Neo4j User nodes.  Plaintext passwords are never
+# persisted, logged, or returned anywhere.
+# ---------------------------------------------------------------------------
+PASSWORD_HASHERS: list[str] = [
+    "django.contrib.auth.hashers.PBKDF2PasswordHasher",
+    "django.contrib.auth.hashers.PBKDF2SHA1PasswordHasher",
+]
 
 
 # ---------------------------------------------------------------------------
@@ -93,21 +134,27 @@ NEO4J_PASSWORD: str = os.environ.get("NEO4J_PASSWORD", "")
 # Django REST Framework
 # ---------------------------------------------------------------------------
 REST_FRAMEWORK: dict = {
+    # Custom auth class: validates JWT via SimpleJWT AccessToken (no ORM),
+    # extracts `userId` claim, sets request.user to AuthenticatedUser.
     "DEFAULT_AUTHENTICATION_CLASSES": (
-        "rest_framework_simplejwt.authentication.JWTAuthentication",
+        "api.authentication.Neo4jJWTAuthentication",
     ),
     "DEFAULT_PERMISSION_CLASSES": (
         "rest_framework.permissions.IsAuthenticated",
     ),
     "DEFAULT_PAGINATION_CLASS": None,
-    # Single custom exception handler (HLD §6.3, Stage 5).
+    # Single custom exception handler (HLD §6.3).
     # Maps all typed service/graph errors to the §4.4 taxonomy envelope.
     "EXCEPTION_HANDLER": "api.exception_handler.api_exception_handler",
 }
 
 
 # ---------------------------------------------------------------------------
-# SimpleJWT
+# SimpleJWT — token library configuration
+#
+# Tokens are constructed MANUALLY (RefreshToken(), AccessToken()) with a
+# custom `userId` claim.  for_user() is never called (no Django user model).
+# Signing uses SECRET_KEY (env-driven).  Lifetimes from env.
 # ---------------------------------------------------------------------------
 SIMPLE_JWT: dict = {
     "ACCESS_TOKEN_LIFETIME": timedelta(
@@ -117,6 +164,8 @@ SIMPLE_JWT: dict = {
         hours=int(os.environ.get("JWT_REFRESH_TOKEN_LIFETIME_HOURS", "24"))
     ),
     "AUTH_HEADER_TYPES": ("Bearer",),
+    # Signing key derives from Django SECRET_KEY (default behaviour).
+    # SIGNING_KEY is not overridden — SimpleJWT uses settings.SECRET_KEY.
 }
 
 

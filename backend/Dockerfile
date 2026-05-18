@@ -25,10 +25,11 @@ ENV DJANGO_SETTINGS_MODULE=config.settings
 # Expose the port the Compose service maps to (HLD §1.5, docker-compose.yml).
 EXPOSE 8000
 
-# Run database migrations (creates the SQLite file for Django auth / SimpleJWT)
-# then start the WSGI server.
+# No relational database — migrate is removed (HLD §6.1, §8, §10).
+# seed_dev_user writes the devuser account into Neo4j idempotently on every
+# startup (safe to re-run; no-op if the user already exists).
 CMD ["sh", "-c", \
-     "python manage.py migrate --noinput && \
+     "python manage.py seed_dev_user && \
       gunicorn config.wsgi:application \
         --bind 0.0.0.0:8000 \
         --workers 2 \

@@ -30,6 +30,7 @@ from rest_framework.views import exception_handler as drf_default_handler
 
 from graph.errors import EntityNotFoundError, GraphError
 from services.errors import (
+    AuthenticationError,
     AuthorizationError,
     ConflictError,
     NotFoundError,
@@ -109,6 +110,13 @@ def api_exception_handler(exc: Exception, context: dict) -> Response | None:
     # -----------------------------------------------------------------------
     # Step 3: Service-layer typed application errors
     # -----------------------------------------------------------------------
+    if isinstance(exc, AuthenticationError):
+        return _error_response(
+            code="AUTHENTICATION_ERROR",
+            message=str(exc),
+            http_status=status.HTTP_401_UNAUTHORIZED,
+        )
+
     if isinstance(exc, ServiceValidationError):
         return _error_response(
             code="VALIDATION_ERROR",

@@ -57,13 +57,18 @@ services:
     mem_limit: 5g
 
     # Healthcheck on the Bolt port — dependents wait until Bolt is accepting connections.
-    # Uses the HTTP API on 7474 which reports {"bolt_routing":...,"neo4j_edition":...}
-    # once the database is fully started (simpler than invoking cypher-shell).
+    # Uses cypher-shell to probe bolt://localhost:7687, confirming that the bolt
+    # connector, auth, and the default database are all ready (not just HTTP :7474).
+    # Credentials are derived at container runtime from NEO4J_AUTH (value: "user/password")
+    # via POSIX sh parameter expansion: ${NEO4J_AUTH%%/*} yields the username,
+    # ${NEO4J_AUTH#*/} yields the password. $$ escaping prevents Compose interpolation
+    # so the shell variable references reach the container intact.
+    # Output is suppressed (> /dev/null 2>&1) so the password is never logged.
     healthcheck:
       test:
         [
           "CMD-SHELL",
-          "wget --no-verbose --tries=1 --spider http://localhost:7474 || exit 1"
+          "cypher-shell -a bolt://localhost:7687 -u \"$${NEO4J_AUTH%%/*}\" -p \"$${NEO4J_AUTH#*/}\" 'RETURN 1' > /dev/null 2>&1 || exit 1"
         ]
       interval: 15s
       timeout: 10s
@@ -102,8 +107,10 @@ services:
 
   # ---------------------------------------------------------------------------
   # backend — Django + DRF API server.
-  # Build context referenced only (app code is a later stage).
+  # Neo4j-only: no SQL database, no volume, no migrate (HLD §6.1, §8).
   # Waits for ETL to complete successfully so the graph is populated.
+  # Waits for neo4j healthy so the Bolt connection is available for the
+  # seed_dev_user startup step.
   # ---------------------------------------------------------------------------
   backend:
     build:

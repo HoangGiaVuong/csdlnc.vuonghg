@@ -49,6 +49,12 @@ class LoginSerializer(serializers.Serializer):
     password = serializers.CharField(min_length=1, write_only=True)
 
 
+class RefreshTokenSerializer(serializers.Serializer):
+    """Validates the request body for POST /api/v1/auth/refresh/."""
+
+    refresh = serializers.CharField(min_length=1)
+
+
 # ---------------------------------------------------------------------------
 # Movie / catalogue serializers
 # ---------------------------------------------------------------------------

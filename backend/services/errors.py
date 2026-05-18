@@ -64,3 +64,16 @@ class AuthorizationError(ServiceError):
 
     Maps to HTTP 403 / AUTHORIZATION_ERROR (HLD §4.4).
     """
+
+
+class AuthenticationError(ServiceError):
+    """
+    Credential verification failed during login.
+
+    Raised when the username does not exist OR when the supplied password
+    does not match the stored hash.  The two cases are INTENTIONALLY
+    indistinguishable to the caller — the client always receives the same
+    generic message so that username enumeration is not possible.
+
+    Maps to HTTP 401 / AUTHENTICATION_ERROR (HLD §4.4, §5.1).
+    """
