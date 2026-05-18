@@ -101,8 +101,9 @@ services:
       - ./datasets:/datasets-src:ro
       # Shared named volume — sanitiser writes *_clean.csv here; neo4j service reads them via LOAD CSV
       - neo4j_import:/var/lib/neo4j/import
-    command: ["/bin/bash", "/db_scripts/run_etl.sh"]
-    user: root
+    entrypoint: ["/bin/bash"]
+    command: ["/db_scripts/run_etl.sh"]
+    user: "0:0"
     # Do not restart on success; retry once on transient failure
     restart: "no"
 
