@@ -31,6 +31,7 @@ Public API surface (consumed exclusively by the Service layer):
     .user_based_cf(user_id, min_rating, min_overlap, top_k, limit) -> list[dict]
     .global_top_rated(user_id, min_rating_count, limit) -> list[dict]
     .item_based_cf(user_id, min_rating, top_seeds, top_k, limit) -> list[dict]
+    .predict_rating(user_id, movie_id, min_rating, max_seeds, top_k, exclude_movie_ids) -> dict
 """
 
 from __future__ import annotations
@@ -51,6 +52,7 @@ from graph.errors import (
 from graph.queries import (
     QUERY_GLOBAL_TOP_RATED,
     QUERY_ITEM_BASED_CF,
+    QUERY_PREDICT_RATING,
     QUERY_RATED_COUNT_PROBE,
     QUERY_USER_BASED_CF,
 )
@@ -258,6 +260,54 @@ RETURN u.userId AS userId, u.username AS username
             tx.run(_cypher)
 
         _safe_write(_work)
+
+    def ensure_demo_usernames(self) -> int:
+        """
+        DEV/DEMO convenience — NFR-6.
+
+        Idempotently assigns username = 'giavuong<i>' to each dataset User node
+        with userId i in 1..24, IF AND ONLY IF:
+          (a) the node exists (ETL has loaded it), AND
+          (b) the node does not already have a username set.
+
+        This guarantees the giavuong1..giavuong24 accounts are loginable after
+        every restart for manual verification without interfering with real login
+        users or running the full ETL again.
+
+        Safety / idempotency:
+          - WHERE u.username IS NULL prevents overwriting any existing username.
+          - Nodes absent from the dataset (userId not found) are silently skipped.
+          - The C5 UNIQUE constraint on User.username means SET u.username is safe
+            as long as the caller only sets usernames not already held by another
+            node.  The pattern 'giavuong<i>' is reserved for these nodes; no
+            normal login user would occupy them unless they deliberately registered
+            with that name (in which case the WHERE guard leaves both untouched).
+
+        Returns the count of nodes that were actually updated (0..24).
+
+        Raises
+        ------
+        GraphUnavailableError  if Neo4j is unreachable.
+        GraphQueryError        for any Cypher failure.
+        """
+        # Cypher: for each userId 1..24, if the node exists and has no username,
+        # set username = 'giavuong' + userId.  Fully idempotent.
+        _cypher = (
+            "MATCH (u:User {userId: $i}) "
+            "WHERE u.username IS NULL "
+            "SET u.username = $uname"
+        )
+
+        def _work(tx) -> int:
+            updated = 0
+            for i in range(1, 25):
+                uname = f"giavuong{i}"
+                result = tx.run(_cypher, i=i, uname=uname)
+                summary = result.consume()
+                updated += summary.counters.properties_set
+            return updated
+
+        return _safe_write(_work)
 
 
 # ---------------------------------------------------------------------------
@@ -740,3 +790,76 @@ class RecommendationRepository:
             elapsed_ms,
         )
         return rows
+
+    def predict_rating(
+        self,
+        user_id: int,
+        movie_id: int,
+        min_rating: float,
+        max_seeds: int,
+        top_k: int,
+        exclude_movie_ids: list[int],
+    ) -> dict[str, Any]:
+        """
+        Predict the rating a target user would give a specific movie.
+
+        Executes predict_rating.cypher (USER_CF → MOVIE_MEAN → GLOBAL_MEAN
+        three-tier fallback).  Designed for offline hold-out evaluation
+        (MAE / RMSE) but callable from the eval HTTP endpoint as well.
+
+        Parameters mirror the Cypher $params:
+          user_id          → $userId         int
+          movie_id         → $movieId        int
+          min_rating       → $minRating      float  (seed qualification threshold)
+          max_seeds        → $maxSeeds       int    (seed cap, mirrors user_based_cf)
+          top_k            → $topK           int    (neighbour fan-out cap)
+          exclude_movie_ids → $excludeMovieIds list[int]  (held-out test set;
+                             may be [] for non-held-out runs; leak-free guarantee
+                             documented in predict_rating.cypher README section)
+
+        Returns a dict with keys:
+          userId          : int
+          movieId         : int
+          predictedRating : float | None  — rating-scale (0.5–5.0), NOT normalised;
+                           None only if the Cypher returns no row (should not
+                           occur in practice given three-tier fallback)
+          method          : str  — 'USER_CF' | 'MOVIE_MEAN' | 'GLOBAL_MEAN' | 'NO_RESULT'
+          neighboursUsed  : int  — neighbours who rated movieId (0 for fallback paths)
+
+        Raises
+        ------
+        GraphUnavailableError  if Neo4j is unreachable.
+        GraphQueryError        for any Cypher failure.
+        """
+        _cypher = QUERY_PREDICT_RATING
+        _params = {
+            "userId": user_id,
+            "movieId": movie_id,
+            "minRating": min_rating,
+            "maxSeeds": max_seeds,
+            "topK": top_k,
+            "excludeMovieIds": exclude_movie_ids,
+        }
+
+        def _work(tx) -> dict[str, Any]:
+            result = tx.run(_cypher, **_params)
+            record = result.single()
+            if record is None:
+                return {
+                    "userId": user_id,
+                    "movieId": movie_id,
+                    "predictedRating": None,
+                    "method": "NO_RESULT",
+                    "neighboursUsed": 0,
+                }
+            return record.data()
+
+        _t0 = time.perf_counter()
+        row = _safe_read(_work)
+        elapsed_ms = (time.perf_counter() - _t0) * 1000
+        logger.info(
+            "recommendation query timing: type=predict_rating userId=%s elapsed_ms=%.1f",
+            user_id,
+            elapsed_ms,
+        )
+        return row

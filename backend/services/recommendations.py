@@ -263,6 +263,55 @@ class RecommendationService:
         }
 
     # ------------------------------------------------------------------
+    # predict_rating — offline accuracy evaluation (MAE / RMSE)
+    # ------------------------------------------------------------------
+
+    def predict_rating(
+        self,
+        user_id: int,
+        movie_id: int,
+        exclude_movie_ids: list[int] | None = None,
+    ) -> dict:
+        """
+        Predict the rating user_id would give movie_id.
+
+        Applies the same tuning constants used by get_user_based so that
+        offline evaluation is consistent with the live recommendation path
+        (UB_MIN_RATING for seed qualification, UB_MAX_SEEDS for seed cap,
+        UB_TOP_K for neighbour fan-out).
+
+        Parameters
+        ----------
+        user_id           : int  — target user
+        movie_id          : int  — movie whose rating is predicted
+        exclude_movie_ids : list[int] | None
+            Held-out test movieIds to exclude from the target user's training
+            profile (leak-free evaluation guarantee; see predict_rating.cypher
+            README section).  Defaults to [] when None.
+
+        Returns
+        -------
+        dict with keys:
+          userId          : int
+          movieId         : int
+          predictedRating : float | None  — rating-scale (0.5–5.0), NOT normalised
+          method          : str  — 'USER_CF' | 'MOVIE_MEAN' | 'GLOBAL_MEAN' | 'NO_RESULT'
+          neighboursUsed  : int
+
+        Raises
+        ------
+        GraphError subclasses propagate unchanged.
+        """
+        return self._recs.predict_rating(
+            user_id=user_id,
+            movie_id=movie_id,
+            min_rating=UB_MIN_RATING,
+            max_seeds=UB_MAX_SEEDS,
+            top_k=UB_TOP_K,
+            exclude_movie_ids=exclude_movie_ids if exclude_movie_ids is not None else [],
+        )
+
+    # ------------------------------------------------------------------
     # Internal helpers
     # ------------------------------------------------------------------
 

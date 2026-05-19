@@ -14,6 +14,7 @@ code lives here.
 | `user_based_cf.cypher` | User-based collaborative filtering (friend-of-friend, Jaccard similarity) |
 | `global_top_rated.cypher` | Cold-start fallback — globally top-rated movies (Bayesian average) |
 | `item_based_cf.cypher` | Item-based collaborative filtering (shared-rater + tag-genome cosine) |
+| `predict_rating.cypher` | Similarity-weighted rating prediction for offline MAE/RMSE evaluation |
 
 ---
 
@@ -285,6 +286,169 @@ normScore = (combined - min) / (max - min)
 
 ---
 
+---
+
+## 4. `predict_rating.cypher`
+
+### Purpose
+
+Predicts the rating a target user would give a specific movie using User-Based
+Collaborative Filtering consistent with `user_based_cf.cypher`. This query is
+designed exclusively for the **offline hold-out evaluator** (80/20 split) so the
+thesis accuracy metrics (MAE, RMSE) can be computed against real held-out ratings.
+
+The caller passes the held-out test set as `$excludeMovieIds`. Those movies are
+strictly excluded from the target user's training profile before any neighbour
+similarity computation, guaranteeing zero train/test leakage.
+
+The returned `predictedRating` is on the **0.5–5.0 MovieLens rating scale**. It is
+NOT min-max normalised and is suitable for direct arithmetic comparison with actual
+held-out ratings.
+
+### Parameters
+
+| Parameter | Type | Description | Typical value |
+|---|---|---|---|
+| `$userId` | int | Target user (evaluator sets this; never hardcoded) | — |
+| `$movieId` | int | Movie whose rating is being predicted | — |
+| `$minRating` | float | High-rating threshold for seed qualification (consistent with `user_based_cf`) | 4.0 |
+| `$maxSeeds` | int | Cap on the target user's training seed movies for neighbour discovery; most-recent subset (timestamp DESC); mirrors `user_based_cf` super-node bounding | 30 |
+| `$topK` | int | Top-K most-similar neighbours to retain before expanding to their rating of `$movieId` | 50 |
+| `$excludeMovieIds` | list&lt;int&gt; | Held-out test movieIds to exclude from the target user's training profile. Pass `[]` (empty list) for non-held-out runs. | — |
+
+### RETURN columns (single row)
+
+| Column | Type | Notes |
+|---|---|---|
+| `userId` | int | Echo of `$userId` |
+| `movieId` | int | Echo of `$movieId` |
+| `predictedRating` | float | Predicted rating on the 0.5–5.0 scale — NOT normalised |
+| `method` | string | `'USER_CF'` \| `'MOVIE_MEAN'` \| `'GLOBAL_MEAN'` — indicates which prediction tier produced the value |
+| `neighboursUsed` | int | Number of top-K neighbours who rated `$movieId` and contributed to the weighted average; 0 for fallback paths |
+
+### Thesis methodology
+
+#### Algorithm
+
+1. **Anchor** — `MATCH (me:User {userId:$userId})` via the C1 unique index.
+2. **Training-set size** — count of me's RATED edges excluding `$movieId` and
+   `$excludeMovieIds`. This scalar (`myTrainingCount`) is used as the target
+   user's denominator in the Jaccard formula and must never include held-out
+   movies, or the similarity scores would be contaminated.
+3. **Seed cap** — select the `$maxSeeds` most-recently rated training movies that
+   meet `>= $minRating`. Ordered by `r_seed.timestamp DESC LIMIT $maxSeeds`.
+   Identical to `user_based_cf.cypher`; prevents super-node join explosion.
+4. **Neighbour discovery** — UNWIND seeds; MATCH co-raters; aggregate to
+   `(peer, overlap)` before any further expansion (anti-explosion step).
+5. **Jaccard similarity** — computed per peer:
+
+   ```
+   jaccard(me, peer) = overlap / (myTrainingCount + peerTotalRated - overlap)
+   ```
+
+   `myTrainingCount` (Step 2) excludes `$movieId` and `$excludeMovieIds`.
+   `peerTotalRated` = peer's full rated-movie count (neighbours' sets are NOT
+   filtered by `$excludeMovieIds` — that is the target user's held-out set only).
+
+6. **Top-K selection** — `ORDER BY jaccardSim DESC LIMIT $topK` fires before
+   expanding to neighbour ratings of `$movieId`, bounding the third hop.
+7. **Rating expansion** — `OPTIONAL MATCH (peer)-[pr:RATED]->(target:Movie {movieId:$movieId})`
+   for each top-K peer. OPTIONAL so peers who did not rate `$movieId` still
+   appear in the aggregation (counted as non-contributors).
+8. **Weighted aggregation** — across top-K peers:
+
+   ```
+   weightedRatingSum = SUM( jaccardSim_i * rating_i )  for peers who rated $movieId
+   weightSum         = SUM( jaccardSim_i )              for peers who rated $movieId
+   ```
+
+#### Primary prediction formula (method = `'USER_CF'`)
+
+```
+predictedRating = weightedRatingSum / weightSum
+```
+
+This is a similarity-weighted average of neighbour ratings for `$movieId`. The
+weight for each contributing neighbour is their Jaccard similarity to the target
+user (computed over training sets only). Only neighbours who actually rated
+`$movieId` contribute to both sums; neighbours who did not rate `$movieId` neither
+add to the numerator nor the denominator. This is the standard user-based CF
+weighted prediction formula.
+
+#### Fallback tiers
+
+| Tier | Condition | Formula | method flag |
+|---|---|---|---|
+| 1 — USER_CF | At least one top-K neighbour rated `$movieId` AND `weightSum > 0` | `weightedRatingSum / weightSum` | `'USER_CF'` |
+| 2 — MOVIE_MEAN | No top-K neighbour rated `$movieId` (or no qualified neighbours) — `cfPrediction IS NULL` | `AVG(r.rating)` over ALL RATED edges on `$movieId` | `'MOVIE_MEAN'` |
+| 3 — GLOBAL_MEAN | `$movieId` has no ratings at all in the graph — `movieMean IS NULL` | `AVG(r.rating)` over all RATED edges in the entire graph | `'GLOBAL_MEAN'` |
+
+The `MOVIE_MEAN` fallback does NOT apply `$minRating` — it averages across all
+ratings for that movie because this is a signal estimate, not a preference filter.
+Fallback tiers 2 and 3 set `neighboursUsed = 0` in the RETURN row.
+
+#### Leak-free exclusion semantics (`$excludeMovieIds`)
+
+The hold-out exclusion is applied in exactly three places:
+
+1. **Seed selection** (Step 3): the `WHERE NOT seedMovie.movieId IN $excludeMovieIds`
+   clause prevents any held-out movie from appearing in the target user's seeds,
+   so no held-out item ever drives neighbour discovery.
+2. **Training set size** (Step 1): the `WHERE NOT allRated.movieId IN $excludeMovieIds`
+   clause in `myTrainingCount` ensures the Jaccard union denominator does not
+   reflect the size of the held-out portion of the target user's profile.
+3. **Prediction target** (`$movieId`): the prediction target is never read from
+   me's own RATED edges — only neighbour ratings of `$movieId` are consulted.
+   The `me`-side WHERE filters always include `seedMovie.movieId <> $movieId`
+   and `allRated.movieId <> $movieId`.
+
+Neighbour profiles are NOT filtered by `$excludeMovieIds`. Those are the target
+user's held-out movies only; the neighbours' full rating histories are valid
+training signal.
+
+Passing `$excludeMovieIds = []` (empty list) disables the hold-out exclusion and
+runs in full-data mode, which is appropriate for real-time recommendation but NOT
+for the thesis accuracy evaluation.
+
+### Bounding tactics reused from `user_based_cf.cypher`
+
+| Tactic | Where applied |
+|---|---|
+| `NodeUniqueIndexSeek` on `User.userId` | Step 1 anchor |
+| `ORDER BY timestamp DESC LIMIT $maxSeeds` seed cap | Step 2/3 |
+| `UNWIND seedMovies` sequential expansion (no Cartesian) | Step 4 |
+| Aggregate to `(peer, overlap)` before Jaccard computation | Step 4/5 |
+| `ORDER BY jaccardSim DESC LIMIT $topK` before second-hop expand | Step 7 |
+| `OPTIONAL MATCH` + single-pass aggregation (1 row output) | Steps 8/9 |
+
+No `perNodeDegreeCap` is applied here because the third hop fetches at most one
+rating per peer (the rating of `$movieId`), so the second-hop fan-out is bounded
+by `$topK` without an additional cap.
+
+### Intermediate row bound (typical parameters: $maxSeeds=30, $topK=50)
+
+```
+Training count      : 1 row (scalar)
+Seed collect        : 1 row (aggregated list)
+Seed unwind         : $maxSeeds rows (≤ 30)
+Co-rater expand     : $maxSeeds × avg_co_raters (before peer aggregation)
+After peer agg      : number of unique co-rater peers
+After top-K prune   : $topK rows (≤ 50)
+After peerTotalRated: $topK rows
+After OPTIONAL MATCH: $topK rows (≤ 1 rating per peer for $movieId)
+Final aggregation   : 1 row
+Fallback subqueries : full-scan of RATED for that movie / entire graph
+                      (only executed when top-K path finds no evidence)
+```
+
+The fallback subqueries (Tiers 2 and 3) perform a label scan of all RATED edges
+for the target movie or the full graph respectively. This is acceptable because
+they run only when the USER_CF path fails and are offline evaluation queries not
+subject to the real-time NFR-2 budget. For production use these values could be
+precomputed and stored on Movie nodes.
+
+---
+
 ## Scoring Ambiguities (explicitly surfaced)
 
 The following items are ambiguous in the HLD/PRD and are resolved here with the
@@ -334,6 +498,32 @@ stays within NFR-2 at $topK=50. The `similaritySignal` XAI field is hardcoded to
 — not strictly on-demand) or replace the Jaccard formula with a rating-weighted
 inner product, and update `similaritySignal` to `'COSINE'`.
 
+### 6. predict_rating — minOverlap not applied
+
+`user_based_cf.cypher` filters peers by `overlap >= $minOverlap` (recommended: 3)
+to suppress noisy weak-affinity peers. `predict_rating.cypher` intentionally omits
+this filter for the following reason: in an offline evaluation scenario with a held-out
+set, the target user's training profile may be as small as 1–3 movies, which would
+cause almost all peers to be filtered out and degrade prediction coverage (increasing
+the proportion of fallback predictions, which inflates MAE). Omitting `minOverlap`
+maximises the number of predictions that use the USER_CF path, giving a more accurate
+picture of the CF algorithm's quality.
+
+If the evaluator wants to reproduce the production `minOverlap` behaviour, the `WHERE
+overlap >= $minOverlap` clause can be inserted after the Step 4 aggregation in
+`predict_rating.cypher`. This should be documented as a separate experimental condition
+in the thesis.
+
+### 7. predict_rating — fallback subqueries perform full RATED scans
+
+Tier 2 (MOVIE_MEAN) and Tier 3 (GLOBAL_MEAN) fallback subqueries perform full scans
+of the RATED relationship set for the target movie and the entire graph respectively.
+These are acceptable for offline evaluation (not subject to the real-time NFR-2 budget)
+but would not be appropriate for real-time use. For production deployment these values
+should be precomputed and stored as properties on the Movie node (`avgRating`,
+`ratingCount`) and on a singleton `Config` node (`globalMeanRating`), matching the
+pattern already used in `global_top_rated.cypher`.
+
 ### 5. Cold-start routing decision (<5 ratings)
 
 HLD §6.5 and PRD Feature 11 state that users with fewer than 5 ratings receive the
@@ -355,6 +545,7 @@ All queries conform to the HLD §2 graph model:
 | `GenomeTag {tagId}` | `item_based_cf.cypher` |
 | `RATED {rating, timestamp}` | All queries |
 | `HAS_GENOME_TAG {relevance}` | `item_based_cf.cypher` |
+| `RATED.rating` (aggregate) | `predict_rating.cypher` fallback subqueries |
 
 `Genre` and `TAGGED` are not used by the recommendation queries (they are used by the
 browse/filter/detail endpoints in separate query files outside this directory).

@@ -76,3 +76,6 @@ QUERY_GLOBAL_TOP_RATED: str = _global_stmts[1]
 
 # ─── Item-based CF ────────────────────────────────────────────────────────────
 QUERY_ITEM_BASED_CF: str = _load("item_based_cf.cypher")
+
+# ─── Rating prediction (offline evaluation / MAE-RMSE) ───────────────────────
+QUERY_PREDICT_RATING: str = _load("predict_rating.cypher")

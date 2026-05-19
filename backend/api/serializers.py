@@ -242,3 +242,35 @@ class MetaSerializer(serializers.Serializer):
     limit = serializers.IntegerField()
     total = serializers.IntegerField()
     totalPages = serializers.IntegerField()
+
+
+# ---------------------------------------------------------------------------
+# Eval serializers — offline accuracy evaluation (POST /api/v1/eval/predict-rating/)
+# ---------------------------------------------------------------------------
+
+class EvalPredictRatingSerializer(serializers.Serializer):
+    """
+    Validates the request body for POST /api/v1/eval/predict-rating/.
+
+    userId and movieId must be positive integers.
+    excludeMovieIds is a list of positive integers representing the held-out
+    test set for leak-free evaluation; defaults to [] when omitted.
+    """
+
+    userId = serializers.IntegerField(min_value=1)
+    movieId = serializers.IntegerField(min_value=1)
+    excludeMovieIds = serializers.ListField(
+        child=serializers.IntegerField(min_value=1),
+        required=False,
+        default=list,
+    )
+
+
+class EvalPredictRatingResponseSerializer(serializers.Serializer):
+    """Shapes the predict_rating result dict from RecommendationService."""
+
+    userId = serializers.IntegerField()
+    movieId = serializers.IntegerField()
+    predictedRating = serializers.FloatField(allow_null=True)
+    method = serializers.CharField()
+    neighboursUsed = serializers.IntegerField()

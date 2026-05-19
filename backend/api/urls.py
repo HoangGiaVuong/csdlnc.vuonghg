@@ -27,6 +27,7 @@ Errors from that view are enveloped by the custom exception handler.
 from django.urls import path
 
 from api.views.auth import LoginView, RegisterView, TokenRefreshView
+from api.views.eval import EvalPredictRatingView
 from api.views.movies import GenreListView, MovieDetailView, MovieListView
 from api.views.ratings import RatingDetailView, RatingsView
 from api.views.recommendations import ItemBasedRecommendationsView, UserBasedRecommendationsView
@@ -68,5 +69,14 @@ urlpatterns = [
         "recommendations/item-based/",
         ItemBasedRecommendationsView.as_view(),
         name="rec-item-based",
+    ),
+
+    # -----------------------------------------------------------------------
+    # Eval — protected (offline accuracy evaluation; JWT required)
+    # -----------------------------------------------------------------------
+    path(
+        "eval/predict-rating/",
+        EvalPredictRatingView.as_view(),
+        name="eval-predict-rating",
     ),
 ]

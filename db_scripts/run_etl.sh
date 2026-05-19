@@ -144,17 +144,59 @@ run_phase "Phase 0 — Schema (constraints + indexes)" \
 IMPORT_DIR="/var/lib/neo4j/import"
 SRC_DIR="/datasets-src"
 
+# ---------------------------------------------------------------------------
+# ETL_SUBSAMPLE_1M — deterministic MovieLens-1M-scale sub-sampling gate
+# ---------------------------------------------------------------------------
+# Default: "true"  — run the sub-sampler before sanitisation so that
+#   downstream phases load the ~1M-scale subset (seed=42, deterministic).
+#   This is the thesis configuration; the full ~25M source in /datasets-src
+#   is NEVER written.
+# Set to "false"   — skip sub-sampling; sanitiser reads the full source
+#   directly (original behaviour, ~25M rows).
+# ---------------------------------------------------------------------------
+ETL_SUBSAMPLE_1M="${ETL_SUBSAMPLE_1M:-true}"
+
+if [ "${ETL_SUBSAMPLE_1M}" = "true" ]; then
+  echo ""
+  echo "  [Subsampling] ETL_SUBSAMPLE_1M=true — generating 1M-scale subset (seed=42)."
+  RAW1M_DIR="${IMPORT_DIR}/_src1m"
+  mkdir -p "${RAW1M_DIR}"
+
+  echo ""
+  echo "=========================================="
+  echo "  Sub-sampling — MovieLens 1M-scale subset"
+  echo "  Source (read-only): ${SRC_DIR}"
+  echo "  Output staging dir: ${RAW1M_DIR}"
+  echo "=========================================="
+
+  if ! SUBSAMPLE_SRC_DIR="${SRC_DIR}" SUBSAMPLE_OUT_DIR="${RAW1M_DIR}" \
+       python3 /db_scripts/subsample_movielens_1m.py; then
+    echo "" >&2
+    echo "FATAL: Sub-sampler (subsample_movielens_1m.py) FAILED. Aborting ETL pipeline." >&2
+    echo "       Fix the error above, then re-run run_etl.sh." >&2
+    echo "       All phases are idempotent — safe to re-run from Phase 0." >&2
+    exit 1
+  fi
+
+  echo "  Sub-sampling complete. 1M-scale CSVs written to ${RAW1M_DIR}."
+  SANITISER_SRC_DIR="${RAW1M_DIR}"
+else
+  echo ""
+  echo "  [Subsampling] ETL_SUBSAMPLE_1M=false — loading full source (~25M rows) from ${SRC_DIR}."
+  SANITISER_SRC_DIR="${SRC_DIR}"
+fi
+
 echo ""
 echo "=========================================="
 echo "  CSV sanitisation — RFC-4180 re-encoding (all source CSVs)"
 echo "  Import dir: ${IMPORT_DIR}"
-echo "  Source dir: ${SRC_DIR}"
+echo "  Source dir: ${SANITISER_SRC_DIR}"
 echo "=========================================="
 
 # Verify every source CSV is present before starting Python.
 for _src in movie.csv genome_tags.csv link.csv rating.csv tag.csv genome_scores.csv; do
-  if [ ! -f "${SRC_DIR}/${_src}" ]; then
-    echo "ERROR: ${SRC_DIR}/${_src} not found. Ensure datasets/ is mounted read-only at ${SRC_DIR}." >&2
+  if [ ! -f "${SANITISER_SRC_DIR}/${_src}" ]; then
+    echo "ERROR: ${SANITISER_SRC_DIR}/${_src} not found. Ensure datasets/ is mounted read-only at ${SRC_DIR}." >&2
     exit 1
   fi
 done
@@ -168,13 +210,14 @@ if ! command -v python3 >/dev/null 2>&1; then
   fi
 fi
 
+export SANITISER_SRC_DIR
 python3 - <<'PY'
 import csv
 import os
 import sys
 
 IMPORT_DIR = "/var/lib/neo4j/import"
-SRC_DIR = "/datasets-src"
+SRC_DIR = os.environ.get("SANITISER_SRC_DIR", "/datasets-src")
 
 # List of (source_filename, dest_filename) pairs.
 # All six source CSVs are re-encoded; tag_clean.csv was previously the only

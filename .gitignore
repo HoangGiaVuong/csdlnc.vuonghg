@@ -51,3 +51,9 @@ event_queue.jsonl
 
 # Large MovieLens dataset files (provisioned out-of-band, not version controlled)
 datasets/*.csv
+
+# Evaluation venv & transient run artefacts (results are regenerable)
+evaluation/.venv/
+evaluation/*.log
+evaluation/plot.out
+evaluation/*_stdout.md
