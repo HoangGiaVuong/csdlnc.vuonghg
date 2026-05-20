@@ -534,6 +534,180 @@ Query A first, compare `ratedCount` to the threshold (5), and route accordingly.
 
 ---
 
+---
+
+## Optimized Engine — Methodology and Artefacts
+
+This section documents the four new artefacts that implement the **OPTIMIZED dual-mode engine** (HLD §6.5.4–§6.5.5). These files work as a set: `precompute_similarity.cypher` runs once at startup to build the precomputed edge layer; the two optimized CF files consume it at request time; `predict_rating_itembased.cypher` provides the item-based offline predictor for thesis evaluation.
+
+---
+
+### `predict_rating_itembased.cypher`
+
+**Purpose:** Predicts the rating a target user would give a specific movie using Item-Based CF. Designed exclusively for the offline hold-out evaluator (80/20 split); returns a predicted rating on the 0.5–5.0 MovieLens scale (NOT normalised to [0,1]).
+
+**Parameters:**
+
+| Parameter | Type | Description | Typical value |
+|---|---|---|---|
+| `$userId` | int | Target user (evaluator sets this; never hardcoded) | — |
+| `$movieId` | int | Movie whose rating is being predicted | — |
+| `$minRating` | float | High-rating threshold for seed qualification | 4.0 |
+| `$maxSeeds` | int | Cap on training seeds (most-recent subset by timestamp) | 20 |
+| `$topK` | int | Top-K most-similar seed→target pairs used in weighted average | 50 |
+| `$excludeMovieIds` | list&lt;int&gt; | Held-out test movieIds excluded from seeds; pass `[]` for full-data mode | — |
+
+**ITEM_CF formula:**
+
+```
+predictedRating = SUM(sim(seed, target) * r_user(seed)) / SUM(sim(seed, target))
+```
+
+where `r_user(seed)` is the user's actual rating of that seed movie (training set only), and `sim(seed, target) = 0.6 * sharedRaterNorm + 0.4 * tagSim` (consistent weights with `item_based_cf.cypher`). Only seeds with `sim > 0` contribute to both numerator and denominator.
+
+**Leak-free `$excludeMovieIds` semantics:** held-out movies are excluded from (a) seed selection and (b) the training-set size used in similarity computation. The prediction target `$movieId` is accessed only from co-raters' RATED edges and the fallback subquery — the user's own rating of `$movieId` is never read. Neighbour/co-rater profiles are NOT filtered by `$excludeMovieIds` (those are the target user's held-out set only; co-rater histories are valid training signal).
+
+**Fallback tiers:**
+
+| Tier | Condition | Formula | `method` flag |
+|---|---|---|---|
+| 1 — ITEM_CF | At least one seed has sim > 0 with target AND weightSum > 0 | Weighted average above | `'ITEM_CF'` |
+| 2 — MOVIE_MEAN | No seed has nonzero similarity to target, or training profile empty | `AVG(r.rating)` over ALL RATED edges on `$movieId` (no `$minRating` filter) | `'MOVIE_MEAN'` |
+| 3 — GLOBAL_MEAN | `$movieId` has no ratings at all in the graph | `AVG(r.rating)` over all RATED edges in the entire graph | `'GLOBAL_MEAN'` |
+
+**RETURN schema (single row):**
+
+| Column | Type | Notes |
+|---|---|---|
+| `userId` | int | Echo of `$userId` |
+| `movieId` | int | Echo of `$movieId` |
+| `predictedRating` | float | Predicted rating on 0.5–5.0 scale — NOT normalised; clamped to [0.5, 5.0] |
+| `method` | string | `'ITEM_CF'` \| `'MOVIE_MEAN'` \| `'GLOBAL_MEAN'` |
+| `neighboursUsed` | int | Count of seeds with sim > 0 contributing to the weighted average; 0 for fallback paths |
+
+---
+
+### `precompute_similarity.cypher`
+
+**Purpose:** Runs once at backend startup (after Neo4j is reachable and ETL has populated the graph) to build the precomputed edge layer consumed by both optimized CF engines. Each of the 9 semicolon-delimited statements must be executed in a separate `session.run()` / transaction call by the backend driver.
+
+**GDS named projection:** `recGraph` — projects `[:User, :Movie]` nodes with `RATED` relationships, `orientation: 'UNDIRECTED'`, with `rating` as the relationship weight property. UNDIRECTED orientation means User nodes share adjacency to Movie nodes they rated (enabling user-user similarity) and Movie nodes share adjacency to User nodes who rated them (enabling movie-movie similarity) — both computed from one bipartite projection.
+
+**Chosen algorithm: `gds.nodeSimilarity` (Jaccard)**
+
+Rationale (explicitly documented in the file):
+
+- (a) **Robustness on Neo4j 5 Community + bundled GDS plugin.** `gds.nodeSimilarity` computes Jaccard directly from bipartite RATED adjacency. It does not require precomputed numeric node properties (rating vectors). `gds.knn` with Cosine requires a `nodeProperties` vector that the MovieLens ETL does NOT produce — using it without that property raises a configuration error. `gds.knn` cosine is documented as the **fallback** (switch by replacing the two `gds.nodeSimilarity.write` blocks and updating `similaritySignal` values).
+- (b) **Single projection reuse** for both user-user and movie-movie similarity.
+- (c) **Equivalence for CF recommendation**: ranking quality difference between Cosine and Jaccard over rated-movie incidence is negligible for CF purposes.
+- (d) **Deterministic convergence** (exact top-K vs approximate KNN sampling).
+
+**Idempotency:** Drops `recGraph` projection if it exists. Deletes all prior `SIMILAR_TO` and `SIMILAR_TO_ITEM` edges before write. Tolerant of empty graphs (0 RATED edges → 0 similarity edges written, no error).
+
+**Edges written:**
+
+| Edge type | Shape | topK default |
+|---|---|---|
+| `SIMILAR_TO` | `(:User)-[:SIMILAR_TO {score:float}]->(:User)` | 50 |
+| `SIMILAR_TO_ITEM` | `(:Movie)-[:SIMILAR_TO_ITEM {score:float}]->(:Movie)` | 50 |
+
+`score` is the Jaccard similarity value in [0,1]. `similarityCutoff: 0.1` suppresses very weak pairs.
+
+**Parameters:** `$topK` — top-K similar nodes to write per node (default 50 per HLD §6.5.4).
+
+**Execution model:** Designed to run at backend startup AFTER ETL via the Neo4j Python driver. Each of the 9 statements executes in a separate write transaction. Re-runs are idempotent and convergent.
+
+---
+
+### `user_based_cf_optimized.cypher`
+
+**Purpose:** User-based CF using precomputed `SIMILAR_TO` edges. Replaces on-demand multi-hop Jaccard computation with a single bounded SIMILAR_TO hop.
+
+**Parameters:**
+
+| Parameter | Type | Description | Typical value |
+|---|---|---|---|
+| `$userId` | int | Authenticated user (JWT; C1 anchor seek; never hardcoded) | — |
+| `$minRating` | float | Minimum rating for a peer's endorsement to qualify | 4.0 |
+| `$limit` | int | Max recommendations to return; must not exceed 100 | 20 |
+
+**Formula:**
+
+```
+rawScore(candidate) = SUM(s.score * r.rating)
+```
+
+over all precomputed neighbours `me-[:SIMILAR_TO {score}]->neighbour` who rated `candidate >= $minRating`. `s.score` is the precomputed Jaccard similarity; `r.rating` is the neighbour's rating of the candidate. Sum weighted by both affinity and endorsement quality.
+
+`similarityScore` = min-max normalised `rawScore` in [0,1] over the candidate set.
+
+**RETURN columns:** IDENTICAL to baseline `user_based_cf.cypher` EXCEPT `similaritySignal = 'GDS_NODE_SIMILARITY'` (baseline uses `'JACCARD'`). All other column names, types, and semantics are unchanged — engine toggle is contract-preserving.
+
+| Column | Baseline value | Optimized value |
+|---|---|---|
+| `similaritySignal` | `'JACCARD'` | `'GDS_NODE_SIMILARITY'` |
+| All other columns | unchanged | unchanged |
+
+**Target performance:** ≤500ms p95 (NFR-1). No multi-hop peer-discovery expansion; no on-demand Jaccard computation; no GDS call at request time. Cost bounded by topK_precompute (50) SIMILAR_TO edges per user.
+
+---
+
+### `item_based_cf_optimized.cypher`
+
+**Purpose:** Item-based CF using precomputed `SIMILAR_TO_ITEM` edges. Replaces on-demand multi-hop shared-rater + tag-genome computation with a single bounded SIMILAR_TO_ITEM hop.
+
+**Parameters:**
+
+| Parameter | Type | Description | Typical value |
+|---|---|---|---|
+| `$userId` | int | Authenticated user (JWT; C1 anchor seek; never hardcoded) | — |
+| `$minRating` | float | Minimum rating for a seed movie to qualify | 4.0 |
+| `$maxSeeds` | int | Max seed movies to expand from (most-recent subset) | 30 |
+| `$limit` | int | Max recommendations to return; must not exceed 100 | 20 |
+
+**Formula:**
+
+```
+rawScore(candidate) = SUM( s.score * userSeedRating )
+```
+
+summed over all seed movies that have a precomputed `SIMILAR_TO_ITEM` edge to `candidate`. `s.score` is the precomputed Jaccard item-item similarity (from `precompute_similarity.cypher`); `userSeedRating` is the authenticated user's actual rating of that seed movie. The best-contributing seed (highest `s.score * userSeedRating` product) is recorded as `sourceMovie` for the XAI payload.
+
+`similarityScore` = min-max normalised `rawScore` in [0,1] over the candidate set.
+
+**RETURN columns:** IDENTICAL to baseline `item_based_cf.cypher` EXCEPT `similaritySignal = 'GDS_NODE_SIMILARITY_ITEM'` (baseline uses `'TAG_GENOME_OVERLAP'` or `'SHARED_RATER'`). All other column names, types, and semantics are unchanged — engine toggle is contract-preserving.
+
+| Column | Baseline value | Optimized value |
+|---|---|---|
+| `similaritySignal` | `'TAG_GENOME_OVERLAP'` or `'SHARED_RATER'` | `'GDS_NODE_SIMILARITY_ITEM'` |
+| `sourceMovie` | Best seed (always populated) | Best seed (always populated) |
+| `neighbourCount` | null | null |
+| All other columns | unchanged | unchanged |
+
+**Target performance:** ≤500ms p95 (NFR-1). No co-rater traversal; no tag-genome join; no on-demand similarity computation; no GDS call at request time. Cost bounded by `$maxSeeds × topK_precompute` (30 × 50 = 1500) SIMILAR_TO_ITEM edge traversals.
+
+---
+
+### THESIS COMPARISON METHODOLOGY
+
+This project implements a **dual-mode recommendation engine** for direct experimental comparison as a thesis evaluation artefact. The two modes share an identical API contract and differ only in the internal query strategy:
+
+| Dimension | Baseline engine | Optimized engine |
+|---|---|---|
+| Files | `user_based_cf.cypher`, `item_based_cf.cypher` | `user_based_cf_optimized.cypher`, `item_based_cf_optimized.cypher` |
+| Peer/item similarity | On-demand multi-hop Jaccard traversal (co-rater counting + tag-genome join at request time) | Single hop over precomputed GDS top-K similarity edges (`SIMILAR_TO` / `SIMILAR_TO_ITEM`) |
+| GDS calls at request time | None | None (precompute runs once at startup) |
+| Precompute step | Not required | `precompute_similarity.cypher` runs ONCE at backend startup (HLD §6.5.4); re-runs are idempotent |
+| Response envelope | §4.5 XAI payload — all columns identical | §4.5 XAI payload — all columns identical |
+| `similaritySignal` field | `'JACCARD'` (user-based) / `'TAG_GENOME_OVERLAP'` or `'SHARED_RATER'` (item-based) | `'GDS_NODE_SIMILARITY'` (user-based) / `'GDS_NODE_SIMILARITY_ITEM'` (item-based) |
+| Target latency | Best-effort; bounded by multi-hop expansion | ≤500ms p95 (NFR-1) |
+
+**Contract-preserving engine toggle:** The backend service routes between engines using the `?engine=baseline` or `?engine=optimized` query parameter (HLD §6.5.5). Both engines return the IDENTICAL response envelope and §4.5 XAI payload. The only observable difference in the API response is the `similaritySignal` string value documented above. This makes the two engines directly comparable in A/B evaluation without any frontend or caller changes.
+
+**Evaluation scope:** `predict_rating.cypher` (user-based predictor) and `predict_rating_itembased.cypher` (item-based predictor) provide the offline MAE/RMSE evaluation layer. Both predictors are engine-independent (they compute similarity on-demand using the full graph) and are not subject to the real-time NFR-1 latency budget.
+
+---
+
 ## Graph Model Conformance
 
 All queries conform to the HLD §2 graph model:
@@ -542,10 +716,12 @@ All queries conform to the HLD §2 graph model:
 |---|---|
 | `User {userId}` | All queries — C1 anchor |
 | `Movie {movieId, title, year}` | All queries |
-| `GenomeTag {tagId}` | `item_based_cf.cypher` |
+| `GenomeTag {tagId}` | `item_based_cf.cypher`, `predict_rating_itembased.cypher` |
 | `RATED {rating, timestamp}` | All queries |
-| `HAS_GENOME_TAG {relevance}` | `item_based_cf.cypher` |
-| `RATED.rating` (aggregate) | `predict_rating.cypher` fallback subqueries |
+| `HAS_GENOME_TAG {relevance}` | `item_based_cf.cypher`, `predict_rating_itembased.cypher` |
+| `SIMILAR_TO {score}` | `user_based_cf_optimized.cypher` (read), `precompute_similarity.cypher` (write) |
+| `SIMILAR_TO_ITEM {score}` | `item_based_cf_optimized.cypher` (read), `precompute_similarity.cypher` (write) |
+| `RATED.rating` (aggregate) | `predict_rating.cypher`, `predict_rating_itembased.cypher` fallback subqueries |
 
 `Genre` and `TAGGED` are not used by the recommendation queries (they are used by the
 browse/filter/detail endpoints in separate query files outside this directory).
