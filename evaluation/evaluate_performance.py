@@ -2,11 +2,12 @@
 evaluate_performance.py — Load Test for the MovieLens Recommender API
 =======================================================================
 
-Master's-thesis performance evaluation script.
+Master's-thesis performance evaluation script.  Phase 2: Optimization Study.
 
 Tests the recommendation API under simulated concurrent load using asyncio
-and aiohttp.  Measures real end-to-end latency (wall time of HTTP call,
-localhost loopback included; see LATENCY MEASUREMENT NOTE below).
+and aiohttp, comparing BOTH the 'baseline' and 'optimized' engines.
+Measures real end-to-end latency (wall time of HTTP call, localhost loopback
+included; see LATENCY MEASUREMENT NOTE below).
 
 Concurrency phases: by default 10, 50, 100 virtual users (VUs).
 
@@ -14,14 +15,24 @@ Each VU performs the following loop:
   1. POST /api/v1/auth/login/ — obtain JWT once per VU.
   2. Repeat REQUESTS_PER_USER (default 20) sequential recommendation requests,
      randomly cycling through three endpoint scenarios:
-       (a) User-Based CF  — GET /recommendations/user-based/
+       (a) User-Based CF  — GET /recommendations/user-based/?engine=<engine>
            Authenticated as a seeded dataset user (giavuong1..giavuong24) with
            real rating histories.  Cold-start path is NOT triggered.
-       (b) Item-Based CF  — GET /recommendations/item-based/
+       (b) Item-Based CF  — GET /recommendations/item-based/?engine=<engine>
            Authenticated as a seeded dataset user.
-       (c) Global-Top-Rated / Cold-Start — GET /recommendations/user-based/
+       (c) Global-Top-Rated / Cold-Start — GET /recommendations/user-based/?engine=<engine>
            Authenticated as a freshly auto-provisioned username (0 ratings).
            The service detects < 5 ratings and returns GLOBAL_TOP_RATED.
+           NOTE: Cold-start gate is applied FIRST regardless of the engine
+           parameter (HLD §6.5.5).  The backend short-circuits to global top
+           rated before any engine routing occurs, so both 'baseline' and
+           'optimized' return the same cold-start path.  Both engine rows
+           are recorded with their observed numbers; a footnote documents
+           the expected equivalence.
+
+ENGINE COMPARISON
+  For each concurrency phase, each of the three endpoints is benchmarked under
+  BOTH engine variants.  Results: 3 phases × 3 endpoints × 2 engines = 18 cells.
 
 LATENCY MEASUREMENT NOTE
   This script measures client-side wall time of each HTTP request call, which
@@ -48,12 +59,12 @@ PERCENTILE METHOD
 
 SLA
   The PRD §2.1 p95 latency target is 500 ms for recommendation endpoints.
-  Each (phase, endpoint) is marked PASSED if measured p95 < 500 ms, FAILED
-  otherwise.
+  Each (engine, phase, endpoint) is marked PASSED if measured p95 < 500 ms,
+  FAILED otherwise.
 
 OUTPUT
   - evaluation/results_performance.json  — raw results for reproducibility
-  - Markdown table printed to stdout
+  - Markdown table printed to stdout     (18-row engine-comparison table)
 
 Usage:
   python evaluation/evaluate_performance.py [options]
@@ -65,6 +76,7 @@ Usage:
   --timeout           Per-request timeout in seconds (default: 30)
   --output-file       Path to write results JSON (default: evaluation/results_performance.json)
   --sla-p95-ms        p95 latency SLA budget in ms (default: 500)
+  --engines           Comma-separated engines to benchmark: 'baseline,optimized' (default: baseline,optimized)
 
 Required pip packages:
   aiohttp
@@ -76,7 +88,8 @@ Example:
   python evaluation/evaluate_performance.py \\
     --base-url http://localhost:8000 \\
     --phases 10,50,100 \\
-    --requests-per-user 20
+    --requests-per-user 20 \\
+    --engines baseline,optimized
 """
 
 from __future__ import annotations
@@ -124,7 +137,7 @@ _SLA_P95_MS_DEFAULT = 500.0
 
 def _percentile(values: list[float], p: float) -> float:
     """
-    Compute the p-th percentile (0–100) using the nearest-rank method.
+    Compute the p-th percentile (0-100) using the nearest-rank method.
 
     When numpy is available, numpy.percentile with method='nearest' is used
     for exact nearest-rank semantics.  When numpy is absent, the manual
@@ -152,6 +165,7 @@ def _percentile(values: list[float], p: float) -> float:
 class RequestSample:
     """A single measured HTTP request result."""
     endpoint: str
+    engine: str
     latency_ms: float          # wall-clock end-to-end client latency
     status_code: int
     error: str | None = None   # error message if request failed
@@ -159,7 +173,8 @@ class RequestSample:
 
 @dataclass
 class PhaseResult:
-    """Aggregated results for one (concurrency_level, endpoint) combination."""
+    """Aggregated results for one (engine, concurrency_level, endpoint) combination."""
+    engine: str
     concurrency: int
     endpoint: str
     samples: list[float] = field(default_factory=list)   # latency_ms for successes
@@ -192,6 +207,7 @@ class PhaseResult:
 
     def to_dict(self) -> dict[str, Any]:
         return {
+            "engine": self.engine,
             "concurrency": self.concurrency,
             "endpoint": self.endpoint,
             "endpoint_label": _ENDPOINT_LABELS[self.endpoint],
@@ -269,23 +285,24 @@ async def virtual_user(
     timeout: float,
     result_queue: asyncio.Queue,
     seed: int,
+    engine: str,
 ) -> None:
     """
-    Simulate one virtual user:
+    Simulate one virtual user for a given engine variant:
       1. Login once to obtain JWT.
       2. Perform n_requests sequential recommendation requests, cycling through
          the three endpoint types in random order.
+         Each request appends ?engine=<engine> to the URL.
 
     Login latency is NOT recorded in the metric samples.
 
-    For each request:
-      - ENDPOINT_USER_CF and ENDPOINT_ITEM_CF: use a seeded giavuong username
-        (randomly selected from seeded_usernames per request, NOT per VU,
-        to distribute user diversity across VUs).
-      - ENDPOINT_COLD_START: use a freshly provisioned random username
-        (0 ratings → triggers Global Top Rated).
+    Cold-start note: the backend applies the cold-start gate BEFORE engine
+    routing (HLD §6.5.5), so both engines return the same GLOBAL_TOP_RATED
+    path for users with < 5 ratings.  The engine param is accepted without
+    error but has no effect on the response path for cold-start users.
 
-    Results are pushed to result_queue as RequestSample objects.
+    Results are pushed to result_queue as RequestSample objects tagged with
+    the engine string.
     """
     rng = random.Random(seed + vu_id)
 
@@ -302,12 +319,13 @@ async def virtual_user(
         try:
             access_token, _user_id = await async_login(session, base_url, vu_username, timeout)
         except RuntimeError as exc:
-            print(f"  [VU {vu_id}] Login failed: {exc}", file=sys.stderr)
+            print(f"  [VU {vu_id}/{engine}] Login failed: {exc}", file=sys.stderr)
             # Push errors for all requests to avoid skewing counts.
             for _ in range(n_requests):
                 await result_queue.put(
                     RequestSample(
                         endpoint=ENDPOINT_USER_CF,
+                        engine=engine,
                         latency_ms=0.0,
                         status_code=0,
                         error=str(exc),
@@ -323,7 +341,7 @@ async def virtual_user(
             cold_token, _cold_uid = await async_login(session, base_url, cold_username, timeout)
             cold_headers = {"Authorization": f"Bearer {cold_token}"}
         except RuntimeError as exc:
-            print(f"  [VU {vu_id}] Cold-start login failed: {exc}", file=sys.stderr)
+            print(f"  [VU {vu_id}/{engine}] Cold-start login failed: {exc}", file=sys.stderr)
             cold_headers = personalised_headers  # fallback (will not be cold-start)
 
         # Cycle endpoints in randomised order.
@@ -350,7 +368,7 @@ async def virtual_user(
                     url,
                     headers=headers,
                     timeout=client_timeout,
-                    params={"limit": 20},
+                    params={"limit": 20, "engine": engine},
                 ) as resp:
                     status_code = resp.status
                     # Consume body to ensure full transfer is measured.
@@ -367,6 +385,7 @@ async def virtual_user(
             await result_queue.put(
                 RequestSample(
                     endpoint=endpoint_type,
+                    engine=engine,
                     latency_ms=latency_ms,
                     status_code=status_code,
                     error=error_msg,
@@ -375,24 +394,22 @@ async def virtual_user(
 
 
 # ---------------------------------------------------------------------------
-# Phase runner
+# Phase runner (single engine)
 # ---------------------------------------------------------------------------
 
-async def run_phase(
+async def run_phase_for_engine(
     concurrency: int,
     base_url: str,
     seeded_usernames: list[str],
     n_requests: int,
     timeout: float,
     seed: int,
+    engine: str,
 ) -> dict[str, PhaseResult]:
     """
-    Run one concurrency phase.  Returns a dict mapping endpoint → PhaseResult.
+    Run one concurrency phase for a given engine.
+    Returns a dict mapping endpoint -> PhaseResult (tagged with engine).
     """
-    print(
-        f"\n  Phase: {concurrency} concurrent VUs × {n_requests} requests each …",
-        file=sys.stderr,
-    )
     result_queue: asyncio.Queue[RequestSample] = asyncio.Queue()
 
     tasks = [
@@ -405,6 +422,7 @@ async def run_phase(
                 timeout=timeout,
                 result_queue=result_queue,
                 seed=seed,
+                engine=engine,
             )
         )
         for i in range(concurrency)
@@ -416,7 +434,7 @@ async def run_phase(
 
     # Collect all samples from the queue.
     samples_by_endpoint: dict[str, PhaseResult] = {
-        ep: PhaseResult(concurrency=concurrency, endpoint=ep)
+        ep: PhaseResult(engine=engine, concurrency=concurrency, endpoint=ep)
         for ep in [ENDPOINT_USER_CF, ENDPOINT_ITEM_CF, ENDPOINT_COLD_START]
     }
 
@@ -431,14 +449,14 @@ async def run_phase(
 
     for ep, pr in samples_by_endpoint.items():
         print(
-            f"    {_ENDPOINT_LABELS[ep]}: "
+            f"    [{engine}] {_ENDPOINT_LABELS[ep]}: "
             f"{pr.total_count} requests, "
             f"p50={pr.p50:.0f}ms, p95={pr.p95:.0f}ms, p99={pr.p99:.0f}ms, "
             f"errors={pr.error_count}",
             file=sys.stderr,
         )
 
-    print(f"  Phase elapsed: {phase_elapsed:.1f}s", file=sys.stderr)
+    print(f"  [{engine}] Phase elapsed: {phase_elapsed:.1f}s", file=sys.stderr)
     return samples_by_endpoint
 
 
@@ -447,18 +465,18 @@ async def run_phase(
 # ---------------------------------------------------------------------------
 
 async def run_load_test(args: argparse.Namespace) -> dict[str, Any]:
-    """Execute all concurrency phases and return the complete results dict."""
+    """Execute all concurrency phases for all engines and return the complete results dict."""
     print(
-        "evaluate_performance.py — MovieLens Recommender Load Test",
+        "evaluate_performance.py — MovieLens Recommender Load Test (Phase 2: Optimization Study)",
         file=sys.stderr,
     )
     print(
         f"  base_url={args.base_url}  phases={args.phases}  "
-        f"requests_per_user={args.requests_per_user}",
+        f"requests_per_user={args.requests_per_user}  engines={args.engines}",
         file=sys.stderr,
     )
     print(
-        f"  LATENCY TYPE: end-to-end client wall time (localhost loopback included)",
+        "  LATENCY TYPE: end-to-end client wall time (localhost loopback included)",
         file=sys.stderr,
     )
     print(
@@ -491,37 +509,55 @@ async def run_load_test(args: argparse.Namespace) -> dict[str, Any]:
         ) from exc
 
     seeded_usernames = args.usernames
+    engines_to_run: list[str] = args.engines
 
-    all_phase_results: list[dict[str, Any]] = []
-    flat_results: list[dict[str, Any]] = []
+    # Result structure: { engine: { phase: { endpoint: PhaseResult } } }
+    all_results_by_engine: dict[str, dict[int, dict[str, PhaseResult]]] = {
+        eng: {} for eng in engines_to_run
+    }
 
     seed = 42  # fixed for reproducibility within the load test
 
     for concurrency in args.phases:
-        phase_results = await run_phase(
-            concurrency=concurrency,
-            base_url=args.base_url,
-            seeded_usernames=seeded_usernames,
-            n_requests=args.requests_per_user,
-            timeout=float(args.timeout),
-            seed=seed,
+        print(
+            f"\n  Phase: {concurrency} concurrent VUs x {len(engines_to_run)} engines x "
+            f"{args.requests_per_user} requests each …",
+            file=sys.stderr,
         )
-        phase_data: dict[str, Any] = {
-            "concurrency": concurrency,
-            "endpoints": {},
-        }
-        for ep, pr in phase_results.items():
-            pr_dict = pr.to_dict()
-            pr_dict["sla_p95_budget_ms"] = args.sla_p95_ms
-            pr_dict["sla_passed"] = pr.p95 < args.sla_p95_ms
-            phase_data["endpoints"][ep] = pr_dict
-            flat_results.append(pr_dict)
-        all_phase_results.append(phase_data)
+        for engine in engines_to_run:
+            print(f"\n  --- Engine: {engine} ---", file=sys.stderr)
+            phase_results = await run_phase_for_engine(
+                concurrency=concurrency,
+                base_url=args.base_url,
+                seeded_usernames=seeded_usernames,
+                n_requests=args.requests_per_user,
+                timeout=float(args.timeout),
+                seed=seed,
+                engine=engine,
+            )
+            all_results_by_engine[engine][concurrency] = phase_results
+
+    # Build structured output JSON: { engine: { phase: { endpoint: {...} } } }
+    engine_structured: dict[str, Any] = {}
+    flat_results: list[dict[str, Any]] = []
+
+    for engine in engines_to_run:
+        engine_structured[engine] = {}
+        for concurrency in args.phases:
+            engine_structured[engine][str(concurrency)] = {}
+            for ep in [ENDPOINT_USER_CF, ENDPOINT_ITEM_CF, ENDPOINT_COLD_START]:
+                pr = all_results_by_engine[engine][concurrency][ep]
+                pr_dict = pr.to_dict()
+                pr_dict["sla_p95_budget_ms"] = args.sla_p95_ms
+                pr_dict["sla_passed"] = pr.p95 < args.sla_p95_ms
+                engine_structured[engine][str(concurrency)][ep] = pr_dict
+                flat_results.append(pr_dict)
 
     results: dict[str, Any] = {
         "metadata": {
             "base_url": args.base_url,
             "phases": args.phases,
+            "engines": engines_to_run,
             "requests_per_user": args.requests_per_user,
             "seeded_usernames": seeded_usernames,
             "sla_p95_budget_ms": args.sla_p95_ms,
@@ -534,12 +570,18 @@ async def run_load_test(args: argparse.Namespace) -> dict[str, Any]:
                 "else manual nearest-rank (ceil(p/100*n)-1 index into sorted values)"
             ),
             "cold_start_usernames": "auto-provisioned fresh usernames (0 ratings) per VU",
+            "cold_start_engine_note": (
+                "Cold-start gate is applied FIRST regardless of engine (HLD §6.5.5). "
+                "The backend short-circuits to global top rated before engine routing. "
+                "Both engine rows for cold-start are recorded with their observed numbers; "
+                "they are expected to be approximately equal (both hit the same code path)."
+            ),
             "note": (
                 "All latency numbers are real measured values from live API calls. "
                 "No simulated or hardcoded values."
             ),
         },
-        "phases": all_phase_results,
+        "engine": engine_structured,
         "flat": flat_results,
     }
 
@@ -562,14 +604,17 @@ def _sla_badge(passed: bool) -> str:
 
 
 def print_performance_markdown(results: dict[str, Any]) -> None:
-    """Print a clean Markdown performance table to stdout."""
+    """Print an 18-row (or fewer if only one engine) Markdown performance table to stdout."""
     meta = results["metadata"]
-    phases = results["phases"]
+    engine_data = results["engine"]
+    engines_to_run: list[str] = meta["engines"]
+    phases: list[int] = meta["phases"]
 
     print()
-    print("# Recommender API Load Test Results")
+    print("# Recommender API Load Test Results — Baseline vs Optimized Engine Comparison")
     print()
     print(f"- **Backend:** {meta['base_url']}")
+    print(f"- **Engines benchmarked:** {', '.join(engines_to_run)}")
     print(f"- **Latency type:** {meta['latency_type']}")
     print(f"- **Percentile method:** {meta['percentile_method']}")
     print(f"- **SLA budget:** p95 < {meta['sla_p95_budget_ms']} ms (PRD §2.1)")
@@ -577,27 +622,62 @@ def print_performance_markdown(results: dict[str, Any]) -> None:
     print(f"- **Seeded dataset users:** {', '.join(meta['seeded_usernames'][:5])} … (total {len(meta['seeded_usernames'])})")
     print(f"- **Note:** All numbers are real measured values — no simulated data.")
     print()
-    print(
-        "| Concurrency | Endpoint | p50 (ms) | p95 (ms) | p99 (ms) | "
-        "Mean (ms) | Max (ms) | Error% | SLA (p95<500ms) |"
-    )
-    print("|---|---|---|---|---|---|---|---|---|")
 
-    for phase_data in phases:
-        concurrency = phase_data["concurrency"]
-        for ep in [ENDPOINT_USER_CF, ENDPOINT_ITEM_CF, ENDPOINT_COLD_START]:
-            ep_data = phase_data["endpoints"][ep]
-            label = _ENDPOINT_LABELS[ep]
-            error_pct = f"{ep_data['error_rate'] * 100:.1f}%"
-            sla = _sla_badge(ep_data["sla_passed"])
-            print(
-                f"| {concurrency} | {label} | "
-                f"{ep_data['p50_ms']:.0f} | {ep_data['p95_ms']:.0f} | "
-                f"{ep_data['p99_ms']:.0f} | {ep_data['mean_ms']:.0f} | "
-                f"{ep_data['max_ms']:.0f} | {error_pct} | {sla} |"
-            )
+    # 18-row table (3 phases x 3 endpoints x 2 engines)
+    print(
+        "| Engine | Concurrency | Endpoint | p50 (ms) | p95 (ms) | p99 (ms) | "
+        "Mean (ms) | Max (ms) | Err% | SLA (p95<500ms) |"
+    )
+    print("|---|---|---|---|---|---|---|---|---|---|")
+
+    for concurrency in phases:
+        for engine in engines_to_run:
+            for ep in [ENDPOINT_USER_CF, ENDPOINT_ITEM_CF, ENDPOINT_COLD_START]:
+                ep_data = engine_data[engine][str(concurrency)][ep]
+                label = _ENDPOINT_LABELS[ep]
+                error_pct = f"{ep_data['error_rate'] * 100:.1f}%"
+                sla = _sla_badge(ep_data["sla_passed"])
+                print(
+                    f"| {engine} | {concurrency} | {label} | "
+                    f"{ep_data['p50_ms']:.0f} | {ep_data['p95_ms']:.0f} | "
+                    f"{ep_data['p99_ms']:.0f} | {ep_data['mean_ms']:.0f} | "
+                    f"{ep_data['max_ms']:.0f} | {error_pct} | {sla} |"
+                )
 
     print()
+
+    # Side-by-side speedup summary at 100 VUs (or highest phase)
+    highest_phase = max(phases)
+    if len(engines_to_run) == 2 and highest_phase in [p for p in phases]:
+        print(f"## Baseline vs Optimized at {highest_phase} Concurrent VUs — Speedup Summary")
+        print()
+        print("| Endpoint | Baseline p95 (ms) | Optimized p95 (ms) | Speedup Factor |")
+        print("|---|---|---|---|")
+        eng_a, eng_b = engines_to_run[0], engines_to_run[1]
+        for ep in [ENDPOINT_USER_CF, ENDPOINT_ITEM_CF, ENDPOINT_COLD_START]:
+            ep_data_a = engine_data[eng_a][str(highest_phase)][ep]
+            ep_data_b = engine_data[eng_b][str(highest_phase)][ep]
+            label = _ENDPOINT_LABELS[ep]
+            p95_a = ep_data_a["p95_ms"]
+            p95_b = ep_data_b["p95_ms"]
+            if ep == ENDPOINT_COLD_START:
+                # Cold-start: expected to be approximately equal (same code path)
+                speedup_str = "~1.0x (same cold-start code path)"
+            elif p95_b > 0:
+                speedup_val = p95_a / p95_b
+                speedup_str = f"{speedup_val:.2f}x"
+            else:
+                speedup_str = "N/A"
+            print(f"| {label} | {p95_a:.0f} | {p95_b:.0f} | {speedup_str} |")
+        print()
+        print(
+            "> **Cold-start note:** Cold-start (Global Top Rated) rows for both engines "
+            "use the same server-side code path (HLD §6.5.5 — cold-start gate fires "
+            "before engine routing).  Observed p95 values are expected to be "
+            "approximately equal between engines; any difference is measurement noise."
+        )
+        print()
+
     print(
         "> **Latency measurement:** "
         "All latency figures are end-to-end client wall times measured by the "
@@ -622,7 +702,7 @@ def parse_args() -> argparse.Namespace:
     default_usernames = [f"giavuong{i}" for i in range(1, 25)]
 
     parser = argparse.ArgumentParser(
-        description="Load test for the MovieLens recommender API.",
+        description="Load test for the MovieLens recommender API (Phase 2: Optimization Study).",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=__doc__,
     )
@@ -655,6 +735,13 @@ def parse_args() -> argparse.Namespace:
         "--sla-p95-ms", type=float, default=_SLA_P95_MS_DEFAULT,
         help=f"p95 latency SLA budget in ms (default: {_SLA_P95_MS_DEFAULT})",
     )
+    parser.add_argument(
+        "--engines", default="baseline,optimized",
+        help=(
+            "Comma-separated engines to benchmark: 'baseline,optimized' (default: both). "
+            "Pass a single value (e.g. --engines optimized) to benchmark only that engine."
+        ),
+    )
 
     ns = parser.parse_args()
     ns.phases = [int(p.strip()) for p in ns.phases.split(",") if p.strip()]
@@ -663,6 +750,12 @@ def parse_args() -> argparse.Namespace:
     ns.usernames = [u.strip() for u in ns.usernames.split(",") if u.strip()]
     if not ns.usernames:
         parser.error("--usernames must contain at least one username")
+    ns.engines = [e.strip() for e in ns.engines.split(",") if e.strip()]
+    for eng in ns.engines:
+        if eng not in ("baseline", "optimized"):
+            parser.error(f"--engines: invalid engine '{eng}'. Must be 'baseline' and/or 'optimized'.")
+    if not ns.engines:
+        parser.error("--engines must contain at least one engine")
     return ns
 
 

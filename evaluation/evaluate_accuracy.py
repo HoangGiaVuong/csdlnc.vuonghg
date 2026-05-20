@@ -5,8 +5,8 @@ evaluate_accuracy.py — Offline Accuracy Evaluation for the MovieLens Recommend
 Master's-thesis evaluation script.  Measures MAE, RMSE, Precision@K, Recall@K,
 and NDCG@K for three recommendation strategies:
 
-  (a) User-Based CF  — predictions via POST /api/v1/eval/predict-rating/
-  (b) Item-Based CF  — ranking via GET /api/v1/recommendations/item-based/
+  (a) User-Based CF  — leak-free predictions via POST /api/v1/eval/predict-rating/ (method='USER_CF')
+  (b) Item-Based CF  — leak-free predictions via POST /api/v1/eval/predict-rating/ (method='ITEM_CF')
   (c) Global Top Rated — non-personalised baseline (movie-mean rating + popularity rank)
 
 Methodology summary (document these facts in your thesis):
@@ -23,7 +23,7 @@ Methodology summary (document these facts in your thesis):
 
   RATING PREDICTION (MAE / RMSE) — User-Based CF
     - For every (u, m) in T_u: call POST /api/v1/eval/predict-rating/
-      with body {"userId": u, "movieId": m, "excludeMovieIds": list(T_u)}.
+      with body {"userId": u, "movieId": m, "excludeMovieIds": list(T_u), "method": "USER_CF"}.
     - excludeMovieIds == T_u ensures that none of the held-out interactions
       are used when computing the target user's training profile inside the
       Cypher query (see predict_rating.cypher LEAK-FREE GUARANTEE).
@@ -33,9 +33,13 @@ Methodology summary (document these facts in your thesis):
       MAE/RMSE arithmetic.  Coverage rate (% non-null) is reported.
 
   RATING PREDICTION (MAE / RMSE) — Item-Based CF
-    - N/A: No item-based rating predictor exists in this backend.
-    - The item-based endpoint is a ranking endpoint only.
-    - MAE/RMSE cells are reported as "N/A" with explicit documentation.
+    - For every (u, m) in T_u: call POST /api/v1/eval/predict-rating/
+      with body {"userId": u, "movieId": m, "excludeMovieIds": list(T_u), "method": "ITEM_CF"}.
+    - Same leak-free guarantee as User-CF: excludeMovieIds=T_u prevents hold-out
+      leakage into the item-based combined-similarity CF predictor.
+    - The item-based predictor uses a three-tier fallback:
+      ITEM_CF → MOVIE_MEAN → GLOBAL_MEAN (mirroring the USER_CF fallback chain).
+    - MAE/RMSE and coverage are aggregated over all (u, m) pairs.
 
   RATING PREDICTION (MAE / RMSE) — Global Top-Rated Baseline
     - For each (u, m) in T_u: predicted rating = the movie's global mean rating
@@ -54,7 +58,8 @@ Methodology summary (document these facts in your thesis):
       - Candidate pool = T_u (held-out) UNION SAMPLE_NEGATIVES randomly sampled
         non-rated movies (default 100 per user, deterministic with RANDOM_SEED).
       - Each candidate is scored by POST /api/v1/eval/predict-rating/
-        with excludeMovieIds=T_u (same leak-free guarantee as MAE/RMSE).
+        with method='USER_CF' and excludeMovieIds=T_u (same leak-free guarantee
+        as MAE/RMSE).
       - Candidates are sorted by predictedRating DESC (null/NO_RESULT scores
         placed last).  Top-K are taken for metric computation.
       - This is the standard "sampled negatives" ranking protocol, widely used
@@ -63,19 +68,17 @@ Methodology summary (document these facts in your thesis):
         relative to full-catalogue evaluation; the negative sample size
         (SAMPLE_NEGATIVES) must be cited in the thesis.
 
-    Item-Based CF (POTENTIAL OPTIMISTIC BIAS):
-      - Uses the live GET /api/v1/recommendations/item-based/ endpoint.
-      - This endpoint scores candidates over the FULL GRAPH, including the
-        target user's held-out interactions.  The item-based CF similarity
-        computation does NOT exclude T_u from the user's profile.
-      - LIMITATION: this means item-based ranking metrics may be mildly
-        optimistically biased compared to a proper hold-out evaluation.
-        This limitation cannot be corrected without a separate leak-free
-        item-based predictor.  It must be explicitly noted when reporting
-        item-based ranking results in the thesis.
-      - The recommended movies are intersected with T_u to find true positives
-        (i.e., ranking is evaluated only on whether held-out movies appear in
-        the top-K list).
+    Item-Based CF (FULLY LEAK-FREE — no impersonation):
+      - Candidate pool = SAME pool as User-CF (T_u UNION sampled negatives).
+      - Each candidate is scored by POST /api/v1/eval/predict-rating/
+        with method='ITEM_CF' and excludeMovieIds=T_u (same leak-free guarantee).
+      - Candidates ranked by predictedRating DESC (null scores placed last).
+      - This completely replaces the prior identity-impersonation approach
+        (which used the live /recommendations/item-based/ endpoint without
+        hold-out isolation).  Results are now fully comparable to User-CF ranking.
+      - METHODOLOGY CHANGE: "Item-based ranking now uses the leak-free item-based
+        predictor instead of the live endpoint (eliminating prior identity-
+        impersonation bias) — fully comparable to User-CF ranking."
 
     Global Top-Rated Baseline (NON-PERSONALISED):
       - The movie-mean rating from Neo4j is used as the score for ranking.
@@ -83,21 +86,29 @@ Methodology summary (document these facts in your thesis):
         enable apples-to-apples ranking comparison.
       - This is a standard non-personalised baseline.
 
+  ENGINE LABEL
+    - The --engine flag (default: 'optimized') records which recommendation
+      engine context this accuracy run is associated with.
+    - NOTE: The eval predict-rating endpoint (POST /api/v1/eval/predict-rating/)
+      uses the SAME predictor implementations for both engines — it does NOT
+      accept an engine parameter.  The engine flag here is purely for thesis
+      provenance and run-metadata labelling.  Accuracy metrics are
+      engine-independent at the predictor level.
+
   OUTPUT
     - evaluation/results_accuracy.json   — full raw results for reproducibility
     - Markdown table printed to stdout    — thesis-ready summary
 
 LIMITATIONS SUMMARY (cite all in the thesis):
-  1. Item-Based CF MAE/RMSE: Not implemented — no item-based rating predictor.
-  2. Item-Based CF ranking: Potential optimistic bias due to lack of hold-out
-     isolation in the live endpoint.
-  3. Global-mean baseline: Does not subtract the individual held-out interaction
+  1. Item-Based CF MAE/RMSE: Now fully implemented via the leak-free
+     item-based predictor endpoint.  Coverage may differ from User-CF
+     if seed movies are sparse for some users.
+  2. Global-mean baseline: Does not subtract the individual held-out interaction
      from the movie mean (negligible at population scale; standard practice).
-  4. Sampled negatives: Ranking metrics use 100 random negatives per user, not
+  3. Sampled negatives: Ranking metrics use 100 random negatives per user, not
      the full unrated catalogue.  Estimates are approximate.
-  5. The evaluation uses only the 24 seeded dataset users (giavuong1..24) who
-     have ratings in Neo4j.  A larger, independently sampled user population
-     would yield more statistically robust estimates.
+  4. Engine flag: accuracy metrics are engine-independent (the eval predictor
+     does not branch by engine); the engine label is provenance-only.
 
 Usage:
   python evaluation/evaluate_accuracy.py [options]
@@ -116,6 +127,7 @@ Usage:
   --auth-username   Username to obtain JWT for eval endpoint (default: eval_accessor)
   --timeout         HTTP request timeout in seconds (default: 60)
   --retries         Max retries on transient HTTP errors (default: 3)
+  --engine          Engine label for provenance: 'baseline' | 'optimized' (default: optimized)
 
 Required pip packages:
   requests, neo4j
@@ -123,7 +135,7 @@ Required pip packages:
 Example:
   NEO4J_PASSWORD=password python evaluation/evaluate_accuracy.py \\
     --base-url http://localhost:8000 \\
-    --n-users 50 --seed 42
+    --n-users 200 --seed 42 --engine optimized
 """
 
 from __future__ import annotations
@@ -299,65 +311,6 @@ def _http_post_with_retry(
     )
 
 
-def _http_get_with_retry(
-    session: requests.Session,
-    url: str,
-    params: dict | None,
-    timeout: int,
-    retries: int,
-    auth_state: _AuthState | None = None,
-) -> dict:
-    """
-    GET with retry on transient errors.  Returns parsed JSON.
-
-    On a 401 response, re-authenticates once via auth_state (refresh → re-login)
-    and retries the request immediately.  This re-auth path is distinct from the
-    transient-error backoff path (5xx / 429).
-    """
-    reauthed = False
-    last_exc: Exception | None = None
-    for attempt in range(1, retries + 1):
-        try:
-            resp = session.get(url, params=params, timeout=timeout)
-            if resp.status_code == 401 and auth_state is not None and not reauthed:
-                print(
-                    f"  [AUTH] 401 on {url}; re-authenticating …",
-                    file=sys.stderr,
-                )
-                auth_state.reauth()
-                auth_state.apply(session)
-                reauthed = True
-                resp = session.get(url, params=params, timeout=timeout)
-                if resp.status_code == 401:
-                    raise RuntimeError(
-                        f"GET {url} returned 401 even after re-authentication. "
-                        "Check that the auth username is valid and the backend is reachable."
-                    )
-            if resp.status_code == 429 or resp.status_code >= 500:
-                wait = 0.5 * attempt
-                print(
-                    f"  [WARN] HTTP {resp.status_code} on attempt {attempt}/{retries}; "
-                    f"retrying in {wait:.1f}s …",
-                    file=sys.stderr,
-                )
-                time.sleep(wait)
-                continue
-            resp.raise_for_status()
-            return resp.json()
-        except requests.exceptions.Timeout as exc:
-            last_exc = exc
-            print(
-                f"  [WARN] Timeout on attempt {attempt}/{retries}; retrying …",
-                file=sys.stderr,
-            )
-            time.sleep(0.5 * attempt)
-        except requests.exceptions.RequestException as exc:
-            raise RuntimeError(f"HTTP error calling {url}: {exc}") from exc
-    raise RuntimeError(
-        f"GET {url} failed after {retries} attempts. Last error: {last_exc}"
-    )
-
-
 # ---------------------------------------------------------------------------
 # Neo4j data access
 # ---------------------------------------------------------------------------
@@ -495,7 +448,7 @@ def _dcg(ranked_relevant: list[bool], k: int) -> float:
     dcg = 0.0
     for i, rel in enumerate(ranked_relevant[:k]):
         if rel:
-            dcg += 1.0 / math.log2(i + 2)  # log2(rank+1), rank is 1-based → i+2
+            dcg += 1.0 / math.log2(i + 2)  # log2(rank+1), rank is 1-based -> i+2
     return dcg
 
 
@@ -522,7 +475,7 @@ def compute_ranking_metrics(
     relevant_movie_ids : set of held-out movies rated >= LIKE_THRESHOLD
     k : cutoff
 
-    Returns dict with keys precision, recall, ndcg (all floats 0–1).
+    Returns dict with keys precision, recall, ndcg (all floats 0-1).
     """
     n_rel = len(relevant_movie_ids)
     if n_rel == 0:
@@ -536,30 +489,36 @@ def compute_ranking_metrics(
 
 
 # ---------------------------------------------------------------------------
-# User-Based CF evaluation helpers
+# Prediction helpers — shared for both USER_CF and ITEM_CF
 # ---------------------------------------------------------------------------
 
-def predict_rating_usercf(
+def predict_rating_via_eval_endpoint(
     session: requests.Session,
     eval_url: str,
     user_id: int,
     movie_id: int,
     exclude_movie_ids: list[int],
+    method: str,
     timeout: int,
     retries: int,
     auth_state: _AuthState | None = None,
 ) -> dict[str, Any]:
     """
-    Call POST /api/v1/eval/predict-rating/ and return the response data dict.
+    Call POST /api/v1/eval/predict-rating/ with a specified method and return
+    the response data dict.
 
+    method: 'USER_CF' | 'ITEM_CF'
     excludeMovieIds is the full held-out test set T_u (leak-free guarantee).
-    The endpoint predicts for the body-supplied userId, not the JWT caller's
-    userId — confirmed from EvalPredictRatingView (eval.py line 65).
+
+    NOTE: The eval endpoint does NOT accept an engine parameter.  It uses the
+    same predictor implementations regardless of which engine is configured on
+    the server.  The engine param on this script is provenance-only.
     """
     payload = {
         "userId": user_id,
         "movieId": movie_id,
         "excludeMovieIds": exclude_movie_ids,
+        "method": method,
     }
     response_json = _http_post_with_retry(
         session, eval_url, payload, timeout, retries, auth_state=auth_state
@@ -567,26 +526,28 @@ def predict_rating_usercf(
     return response_json["data"]
 
 
-def score_candidates_usercf(
+def score_candidates_via_eval_endpoint(
     session: requests.Session,
     eval_url: str,
     user_id: int,
     candidate_movie_ids: list[int],
     exclude_movie_ids: list[int],
+    method: str,
     timeout: int,
     retries: int,
     auth_state: _AuthState | None = None,
 ) -> list[tuple[int, float | None]]:
     """
-    Score each candidate movie for user_id using the predict-rating endpoint.
+    Score each candidate movie for user_id using the predict-rating endpoint
+    with the specified method ('USER_CF' or 'ITEM_CF').
 
     Returns list of (movieId, score) sorted by score DESC (None placed last).
     """
     scored: list[tuple[int, float | None]] = []
     for mid in candidate_movie_ids:
-        result = predict_rating_usercf(
-            session, eval_url, user_id, mid, exclude_movie_ids, timeout, retries,
-            auth_state=auth_state,
+        result = predict_rating_via_eval_endpoint(
+            session, eval_url, user_id, mid, exclude_movie_ids, method,
+            timeout, retries, auth_state=auth_state,
         )
         scored.append((mid, result.get("predictedRating")))
 
@@ -597,28 +558,6 @@ def score_candidates_usercf(
 
     scored.sort(key=sort_key)
     return scored
-
-
-def get_item_based_recommendations(
-    session: requests.Session,
-    rec_url: str,
-    limit: int,
-    timeout: int,
-    retries: int,
-    auth_state: _AuthState | None = None,
-) -> list[int]:
-    """
-    Call GET /api/v1/recommendations/item-based/ and return list of recommended movieIds.
-
-    METHODOLOGICAL NOTE: This endpoint operates over the full graph including
-    the token user's held-out ratings.  Results may be mildly optimistically
-    biased.  See module docstring for the full limitation note.
-    """
-    response_json = _http_get_with_retry(
-        session, rec_url, params={"limit": limit}, timeout=timeout, retries=retries,
-        auth_state=auth_state,
-    )
-    return [int(item["movieId"]) for item in response_json.get("data", [])]
 
 
 # ---------------------------------------------------------------------------
@@ -691,6 +630,11 @@ def run_evaluation(args: argparse.Namespace) -> dict[str, Any]:
             f"Is the backend running? Details: {exc}"
         ) from exc
     print("  JWT obtained.", file=sys.stderr)
+    print(
+        f"  Engine label for this run: {args.engine!r} "
+        "(provenance only — eval predictor is engine-independent)",
+        file=sys.stderr,
+    )
 
     eval_url = f"{args.base_url}/api/v1/eval/predict-rating/"
     k_list: list[int] = args.k_list
@@ -707,10 +651,16 @@ def run_evaluation(args: argparse.Namespace) -> dict[str, Any]:
     )
 
     # Accumulators for User-CF rating prediction (MAE/RMSE)
-    ub_rating_errors: list[float] = []       # abs errors for MAE
-    ub_rating_sq_errors: list[float] = []    # squared errors for RMSE
+    ub_rating_errors: list[float] = []
+    ub_rating_sq_errors: list[float] = []
     ub_null_count = 0
     ub_total_pairs = 0
+
+    # Accumulators for Item-CF rating prediction (MAE/RMSE)
+    ib_rating_errors: list[float] = []
+    ib_rating_sq_errors: list[float] = []
+    ib_null_count = 0
+    ib_total_pairs = 0
 
     # Accumulators for Global-mean baseline (MAE/RMSE)
     gtr_rating_errors: list[float] = []
@@ -755,9 +705,9 @@ def run_evaluation(args: argparse.Namespace) -> dict[str, Any]:
         # 5b. User-Based CF — rating prediction (MAE/RMSE)
         ub_total_pairs += len(test_movie_ids)
         for movie_id in test_movie_ids:
-            result = predict_rating_usercf(
+            result = predict_rating_via_eval_endpoint(
                 http_session, eval_url, user_id, movie_id, test_movie_ids,
-                args.timeout, args.retries, auth_state=eval_auth,
+                "USER_CF", args.timeout, args.retries, auth_state=eval_auth,
             )
             predicted = result.get("predictedRating")
             actual = test_rating_map[movie_id]
@@ -768,7 +718,23 @@ def run_evaluation(args: argparse.Namespace) -> dict[str, Any]:
                 ub_rating_errors.append(err)
                 ub_rating_sq_errors.append(err ** 2)
 
-        # 5c. Global-mean baseline — rating prediction (MAE/RMSE)
+        # 5c. Item-Based CF — rating prediction (MAE/RMSE) — LEAK-FREE via eval endpoint
+        ib_total_pairs += len(test_movie_ids)
+        for movie_id in test_movie_ids:
+            result = predict_rating_via_eval_endpoint(
+                http_session, eval_url, user_id, movie_id, test_movie_ids,
+                "ITEM_CF", args.timeout, args.retries, auth_state=eval_auth,
+            )
+            predicted = result.get("predictedRating")
+            actual = test_rating_map[movie_id]
+            if predicted is None:
+                ib_null_count += 1
+            else:
+                err = abs(predicted - actual)
+                ib_rating_errors.append(err)
+                ib_rating_sq_errors.append(err ** 2)
+
+        # 5d. Global-mean baseline — rating prediction (MAE/RMSE)
         movie_means = fetch_movie_global_means(driver, test_movie_ids)
         for movie_id in test_movie_ids:
             actual = test_rating_map[movie_id]
@@ -780,7 +746,7 @@ def run_evaluation(args: argparse.Namespace) -> dict[str, Any]:
                 gtr_rating_errors.append(err)
                 gtr_rating_sq_errors.append(err ** 2)
 
-        # 5d. Build candidate pool for ranking
+        # 5e. Build candidate pool for ranking
         # Candidate pool = T_u (held-out) UNION N random non-rated movies
         rated_ids = train_movie_id_set | set(test_movie_ids)
         unrated_ids = [mid for mid in all_movie_ids if mid not in rated_ids]
@@ -789,14 +755,23 @@ def run_evaluation(args: argparse.Namespace) -> dict[str, Any]:
         sampled_negatives = neg_rng.sample(unrated_ids, n_neg)
         candidate_pool = list(test_movie_ids) + sampled_negatives
 
-        # 5e. User-Based CF ranking
-        scored_ub = score_candidates_usercf(
+        # 5f. User-Based CF ranking (leak-free via eval endpoint)
+        scored_ub = score_candidates_via_eval_endpoint(
             http_session, eval_url, user_id, candidate_pool, test_movie_ids,
-            args.timeout, args.retries, auth_state=eval_auth,
+            "USER_CF", args.timeout, args.retries, auth_state=eval_auth,
         )
         ub_ranked_movie_ids = [mid for mid, _ in scored_ub]
 
-        # 5f. Global Top-Rated baseline ranking (rank by movie mean DESC)
+        # 5g. Item-Based CF ranking (LEAK-FREE via eval endpoint — replaces prior
+        #     identity-impersonation approach that used the live /recommendations/item-based/).
+        #     Candidate pool is IDENTICAL to User-CF for full comparability.
+        scored_ib = score_candidates_via_eval_endpoint(
+            http_session, eval_url, user_id, candidate_pool, test_movie_ids,
+            "ITEM_CF", args.timeout, args.retries, auth_state=eval_auth,
+        )
+        ib_ranked_movie_ids = [mid for mid, _ in scored_ib]
+
+        # 5h. Global Top-Rated baseline ranking (rank by movie mean DESC)
         all_means = fetch_movie_global_means(driver, candidate_pool)
         gtr_scored = sorted(
             candidate_pool,
@@ -805,31 +780,7 @@ def run_evaluation(args: argparse.Namespace) -> dict[str, Any]:
         )
         gtr_ranked_movie_ids = list(gtr_scored)
 
-        # 5g. Item-Based CF ranking — use live endpoint via user's JWT
-        # Re-obtain a user-specific token for the giavuong<n> username if
-        # this user is one of the 24 dataset users (userId 1..24).
-        ib_ranked_movie_ids: list[int] = []
-        if 1 <= user_id <= 24:
-            ib_username = f"giavuong{user_id}"
-            try:
-                ib_auth = _AuthState(args.base_url, ib_username, args.timeout)
-                ib_auth.login()
-                ib_session = requests.Session()
-                ib_auth.apply(ib_session)
-                ib_recs_url = f"{args.base_url}/api/v1/recommendations/item-based/"
-                ib_ranked_movie_ids = get_item_based_recommendations(
-                    ib_session,
-                    ib_recs_url,
-                    limit=max(k_list),
-                    timeout=args.timeout,
-                    retries=args.retries,
-                    auth_state=ib_auth,
-                )
-            except RuntimeError as exc:
-                print(f"\n  [WARN] Item-CF fetch failed for userId={user_id}: {exc}", file=sys.stderr)
-                ib_ranked_movie_ids = []
-
-        # 5h. Compute ranking metrics for each K
+        # 5i. Compute ranking metrics for each K
         user_ranking_result: dict[str, Any] = {}
         for k in k_list:
             # User-CF
@@ -838,17 +789,17 @@ def run_evaluation(args: argparse.Namespace) -> dict[str, Any]:
             if ub_metrics.get("skipped"):
                 ranking_skipped_counts["user_cf"] += 1
 
+            # Item-CF (leak-free)
+            ib_metrics = compute_ranking_metrics(ib_ranked_movie_ids, relevant_set, k)
+            ranking_accumulator[k]["item_cf"].append(ib_metrics)
+            if ib_metrics.get("skipped"):
+                ranking_skipped_counts["item_cf"] += 1
+
             # Global Top-Rated
             gtr_metrics = compute_ranking_metrics(gtr_ranked_movie_ids, relevant_set, k)
             ranking_accumulator[k]["global_tr"].append(gtr_metrics)
             if gtr_metrics.get("skipped"):
                 ranking_skipped_counts["global_tr"] += 1
-
-            # Item-CF
-            ib_metrics = compute_ranking_metrics(ib_ranked_movie_ids, relevant_set, k)
-            ranking_accumulator[k]["item_cf"].append(ib_metrics)
-            if ib_metrics.get("skipped"):
-                ranking_skipped_counts["item_cf"] += 1
 
             user_ranking_result[f"k{k}"] = {
                 "user_cf": ub_metrics,
@@ -887,6 +838,12 @@ def run_evaluation(args: argparse.Namespace) -> dict[str, Any]:
     ub_rmse = _rmse(ub_rating_sq_errors)
     ub_coverage = (
         len(ub_rating_errors) / ub_total_pairs if ub_total_pairs > 0 else 0.0
+    )
+
+    ib_mae = _mean(ib_rating_errors)
+    ib_rmse = _rmse(ib_rating_sq_errors)
+    ib_coverage = (
+        len(ib_rating_errors) / ib_total_pairs if ib_total_pairs > 0 else 0.0
     )
 
     gtr_mae = _mean(gtr_rating_errors)
@@ -938,6 +895,12 @@ def run_evaluation(args: argparse.Namespace) -> dict[str, Any]:
             "base_url": args.base_url,
             "neo4j_uri": args.neo4j_uri,
             "dataset_scale": scale,
+            "engine_label": args.engine,
+            "engine_note": (
+                "Engine label is provenance-only. The eval predict-rating endpoint "
+                "does not accept an engine parameter — both USER_CF and ITEM_CF "
+                "predictor implementations are engine-independent."
+            ),
         },
         "rating_prediction": {
             "user_cf": {
@@ -947,15 +910,20 @@ def run_evaluation(args: argparse.Namespace) -> dict[str, Any]:
                 "n_pairs_total": ub_total_pairs,
                 "n_pairs_predicted": len(ub_rating_errors),
                 "n_pairs_null": ub_null_count,
-                "methodology": "Leak-free via POST /api/v1/eval/predict-rating/ with excludeMovieIds=T_u",
+                "methodology": "Leak-free via POST /api/v1/eval/predict-rating/ with method='USER_CF' and excludeMovieIds=T_u",
             },
             "item_cf": {
-                "mae": None,
-                "rmse": None,
+                "mae": ib_mae,
+                "rmse": ib_rmse,
+                "coverage": ib_coverage,
+                "n_pairs_total": ib_total_pairs,
+                "n_pairs_predicted": len(ib_rating_errors),
+                "n_pairs_null": ib_null_count,
                 "methodology": (
-                    "N/A — No item-based rating predictor is implemented. "
-                    "The item-based endpoint provides a ranking list only. "
-                    "MAE/RMSE cannot be computed."
+                    "Leak-free via POST /api/v1/eval/predict-rating/ with method='ITEM_CF' "
+                    "and excludeMovieIds=T_u. "
+                    "Three-tier fallback: ITEM_CF -> MOVIE_MEAN -> GLOBAL_MEAN. "
+                    "Replaces prior N/A placeholder — real measured values."
                 ),
             },
             "global_tr": {
@@ -1004,6 +972,7 @@ def print_markdown_table(results: dict[str, Any]) -> None:
     rk = results["ranking"]
     k_list = meta["k_list"]
     scale = meta["dataset_scale"]
+    engine_label = meta.get("engine_label", "optimized")
 
     print()
     print("# Recommender Accuracy Evaluation Results")
@@ -1015,6 +984,7 @@ def print_markdown_table(results: dict[str, Any]) -> None:
     print(f"- **Sampled negatives per user:** {meta['sample_negatives']}")
     print(f"- **Dataset scale (Neo4j):** {scale['userCount']} users, {scale['ratingCount']} ratings")
     print(f"- **K values:** {', '.join(str(k) for k in k_list)}")
+    print(f"- **Engine label (provenance):** {engine_label} — accuracy metrics are engine-independent at the predictor level")
     print()
     print("## Rating Prediction (MAE / RMSE)")
     print()
@@ -1023,17 +993,23 @@ def print_markdown_table(results: dict[str, Any]) -> None:
 
     ub = rp["user_cf"]
     cov = f"{ub['coverage']:.1%} ({ub['n_pairs_predicted']}/{ub['n_pairs_total']})"
-    print(f"| **User-Based CF** | {_fmt(ub['mae'])} | {_fmt(ub['rmse'])} | {cov} | Leak-free via /eval/predict-rating/ excludeMovieIds=T_u |")
+    print(f"| **User-Based CF** | {_fmt(ub['mae'])} | {_fmt(ub['rmse'])} | {cov} | Leak-free via /eval/predict-rating/ method=USER_CF excludeMovieIds=T_u |")
 
     ib = rp["item_cf"]
-    print(f"| **Item-Based CF** | N/A | N/A | — | [^1] No item-based rating predictor; ranking metrics only |")
+    ib_cov = f"{ib['coverage']:.1%} ({ib['n_pairs_predicted']}/{ib['n_pairs_total']})"
+    print(f"| **Item-Based CF** | {_fmt(ib['mae'])} | {_fmt(ib['rmse'])} | {ib_cov} | Leak-free via /eval/predict-rating/ method=ITEM_CF excludeMovieIds=T_u [^1] |")
 
     gtr = rp["global_tr"]
     gtr_cov = f"{gtr['n_pairs_predicted']}/{ub['n_pairs_total']}" if ub["n_pairs_total"] > 0 else "—"
     print(f"| **Global Top Rated** | {_fmt(gtr['mae'])} | {_fmt(gtr['rmse'])} | {gtr_cov} | Movie global mean; [^2] does not exclude individual held-out pair |")
 
     print()
-    print("[^1] **Item-Based CF MAE/RMSE: N/A.** The item-based endpoint is a ranking endpoint only. No item-based rating predictor is implemented in this backend. MAE and RMSE cannot be computed for this method.")
+    print(
+        "[^1] **Item-Based CF MAE/RMSE:** Measured via the leak-free item-based predictor "
+        "(POST /eval/predict-rating/ method='ITEM_CF', excludeMovieIds=T_u). "
+        "Three-tier fallback: ITEM_CF -> MOVIE_MEAN -> GLOBAL_MEAN. "
+        "Coverage < 100% occurs when no qualifying seed movies exist for a user."
+    )
     print("[^2] **Global baseline limitation:** The global movie mean is computed over all ratings including the individual held-out (u,m) pair. This is standard practice for non-personalised baselines; the bias is negligible at population scale.")
     print()
 
@@ -1053,7 +1029,7 @@ def print_markdown_table(results: dict[str, Any]) -> None:
         )
         ib_r = kdata["item_cf"]
         print(
-            f"| **Item-Based CF** [^3] | {_fmt(ib_r['precision'])} | {_fmt(ib_r['recall'])} | "
+            f"| **Item-Based CF** | {_fmt(ib_r['precision'])} | {_fmt(ib_r['recall'])} | "
             f"{_fmt(ib_r['ndcg'])} | {ib_r['users_evaluated']} ({ib_r['users_skipped']} skipped) |"
         )
         gtr_r = kdata["global_tr"]
@@ -1064,20 +1040,23 @@ def print_markdown_table(results: dict[str, Any]) -> None:
         print()
 
     print(
-        "[^3] **Item-Based CF ranking: methodological limitation.** "
-        "The live /recommendations/item-based/ endpoint computes similarity scores "
-        "over the full graph, including the token user's held-out interactions. "
-        "Item-based ranking metrics may be mildly optimistically biased compared to "
-        "a proper hold-out evaluation. This limitation cannot be corrected without a "
-        "separate leak-free item-based predictor endpoint."
+        "[^3] **Methodology change (Item-Based CF ranking):** "
+        "Item-based ranking now uses the leak-free item-based predictor "
+        "(POST /eval/predict-rating/ method=ITEM_CF, excludeMovieIds=T_u) "
+        "instead of the live /recommendations/item-based/ endpoint. "
+        "This eliminates prior identity-impersonation bias and makes Item-CF ranking "
+        "fully comparable to User-CF ranking. "
+        "Candidate pool is identical for both CF methods (T_u UNION sampled negatives)."
     )
     print()
     print(
-        "**Candidate-pool protocol (User-CF & Global ranking):** "
+        "**Candidate-pool protocol (all methods):** "
         f"Candidates = held-out T_u UNION {results['metadata']['sample_negatives']} "
         "randomly sampled non-rated movies (per-user deterministic seed). "
-        "Ranked by predictedRating DESC for User-CF; by global movie mean DESC for "
-        "Global Top Rated. This is the sampled-negatives ranking evaluation protocol."
+        "User-CF ranked by predictedRating DESC (method=USER_CF, leak-free). "
+        "Item-CF ranked by predictedRating DESC (method=ITEM_CF, leak-free). "
+        "Global Top Rated ranked by global movie mean DESC. "
+        "This is the sampled-negatives ranking evaluation protocol."
     )
     print()
 
@@ -1149,6 +1128,14 @@ def parse_args() -> argparse.Namespace:
         "--retries", type=int, default=3,
         help="Max retries on transient HTTP errors (default: 3)",
     )
+    parser.add_argument(
+        "--engine", default="optimized", choices=["baseline", "optimized"],
+        help=(
+            "Engine label for thesis provenance: 'baseline' | 'optimized' (default: optimized). "
+            "NOTE: The eval predict-rating endpoint does NOT accept an engine parameter. "
+            "Accuracy metrics are engine-independent. This flag is recorded in run metadata only."
+        ),
+    )
 
     ns = parser.parse_args()
     ns.k_list = [int(k.strip()) for k in ns.k_list.split(",") if k.strip()]
@@ -1165,7 +1152,8 @@ def main() -> None:
     )
     print(
         f"  base_url={args.base_url}  neo4j_uri={args.neo4j_uri}  "
-        f"seed={args.seed}  n_users={args.n_users}  min_ratings={args.min_ratings}",
+        f"seed={args.seed}  n_users={args.n_users}  min_ratings={args.min_ratings}  "
+        f"engine_label={args.engine}",
         file=sys.stderr,
     )
     results = run_evaluation(args)
