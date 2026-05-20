@@ -243,11 +243,11 @@ The frontend renders this as a plain-language sentence (§7.6). Rationale: a sin
 
 | NFR | Satisfied by | Where |
 |---|---|---|
-| NFR-1 (rec p95 ≤ 500 ms incl. XAI) | Anchored seek + top-K pruned traversal, XAI assembled from the same traversal result (no second query) | §6 algorithms, §7 rec endpoints |
-| NFR-2 (traversal ≤ 500 ms p95, no per-request precompute) | Constraints C1–C4 backing indexes, early `LIMIT`, degree-capped FoF, on-demand Cypher/GDS only | §2.4, §6 |
+| NFR-1 (rec p95 ≤ 500 ms incl. XAI) | The **OPTIMIZED engine** (§6.5.4) is the path responsible for meeting the budget: anchor seek + walk over precomputed top-K `SIMILAR_TO` / `SIMILAR_TO_ITEM` edges (no multi-hop expansion at request time); XAI assembled from the same traversal result (no second query). The BASELINE engine (§6.5.1–§6.5.3) is deliberately retained for thesis comparison and is **not expected** to meet the budget at NFR-3 scale | §6.5, §7 rec endpoints |
+| NFR-2 (Dual-mode: baseline + optimized) | Both engines return the identical response envelope + §4.5 XAI payload and are selected by an `engine` query param (§6.5.5). BASELINE — on-demand bounded multi-hop CF, no precompute (§6.5.1–§6.5.3). OPTIMIZED — Neo4j GDS in-memory projection built once at backend startup; `SIMILAR_TO` / `SIMILAR_TO_ITEM` top-K edges written once and reused per request (§6.5.4). Constraints C1–C5 backing indexes support both | §2.4, §6.5 |
 | NFR-3 (MovieLens-1M reference) | Batched ETL, page cache sized to working graph, all perf reasoning assumes 1M ratings | §3, §8 |
-| NFR-4 (Neo4j memory) | Compose: heap init/max ≈2G, pagecache ≈2G, container limit ≈5G | §1.5, §8 |
-| NFR-5 (GDS enabled) | Compose: GDS plugin installed/enabled at startup, GDS procedures allow-listed | §1.5, §8 |
+| NFR-4 (Neo4j memory) | Compose: heap init/max ≈2G, pagecache ≈2G, container limit ≈5G + `NEO4J_dbms_memory_transaction_total_max=2G`. **Implementation note (§6.5.4):** the GDS projection + precomputed `SIMILAR_TO` edges consume additional Neo4j memory beyond the baseline; backend/database writers must validate headroom at startup via `gds.*.estimate` and raise the container limit if the projection does not fit | §1.5, §8 |
+| NFR-5 (GDS enabled) | Compose: GDS plugin installed/enabled at startup, GDS procedures allow-listed; the optimized engine consumes the GDS dependency (§6.5.4) | §1.5, §8 |
 
 ---
 
@@ -351,20 +351,28 @@ One shared `neo4j` driver instance per backend process (created at app start, cl
 
 ### 6.5 Recommendation algorithms
 
-#### User-based CF (Feature 11)
+Two functionally equivalent **engines** implement Features 11 and 12 under NFR-2. Both return the **identical** response envelope (§4.1) and §4.5 XAI payload — they differ only in the source of the similarity score (on-demand multi-hop traversal vs precomputed top-K edges). The engine is selected per request by the `engine` query param (§6.5.5).
+
+| Engine | Path | Precomputation | NFR-1 ≤500 ms p95 |
+|---|---|---|---|
+| `baseline` | On-demand multi-hop Cypher CF (§6.5.1–§6.5.3) | None — every score computed at request time | Not expected to meet at NFR-3 scale; retained as the thesis performance-comparison baseline |
+| `optimized` | Walk precomputed `SIMILAR_TO` / `SIMILAR_TO_ITEM` edges (§6.5.4) | GDS projection + KNN run once at backend startup after ETL; top-K similarity edges written once and reused | The path responsible for meeting NFR-1 |
+
+#### 6.5.1 BASELINE — User-based CF (Feature 11)
 
 - Anchor: `(me:User {userId:$userId})` — O(1) via C1.
 - Friend-of-friend: `me -[:RATED]-> sharedMovie <-[:RATED]- neighbour`, where `neighbour ≠ me`.
 - Similarity: **Jaccard** over the rated-movie sets of `me` vs each `neighbour` (set overlap / set union), with **Cosine** over shared `rating` vectors as the alternate signal. The chosen signal is reported in the XAI `similaritySignal`. GDS (NFR-5) may be used for the similarity computation on the on-demand neighbour subgraph.
 - Candidate generation: movies rated highly (`rating ≥ 4.0`) by top-K most-similar neighbours that `me` has **not** rated.
 - Score: sum/weighted-avg of neighbour similarity × neighbour rating; rank descending; return top `limit`.
-- XAI: `recType=USER_BASED`, `neighbourCount` = distinct neighbours endorsing the movie, `similaritySignal`, `similarityScore`, `supportingRatingThreshold=4.0`.
+- Bounded: top-K peer `LIMIT` applied before the second-hop expansion; degree caps on FoF to neutralise super-nodes.
+- XAI: `recType=USER_BASED`, `neighbourCount` = distinct neighbours endorsing the movie, `similaritySignal=JACCARD` or `COSINE`, `similarityScore`, `supportingRatingThreshold=4.0`.
 
-#### Cold-start fallback (Feature 11, PRD §1.4)
+#### 6.5.2 BASELINE — Cold-start fallback (Feature 11, PRD §1.4)
 
-If the authenticated user has `< 5` `RATED` relationships ⇒ return **Global Top Rated**: movies ranked by aggregate/average `rating` with a minimum rating-count threshold (to exclude thinly-rated movies). XAI: `recType=GLOBAL_TOP_RATED`, `similaritySignal=AGGREGATE_RATING`, neighbour/source/score null. The decision (`<5`) is a service-layer business rule.
+If the authenticated user has `< 5` `RATED` relationships ⇒ return **Global Top Rated**: movies ranked by aggregate/average `rating` with a minimum rating-count threshold (to exclude thinly-rated movies). XAI: `recType=GLOBAL_TOP_RATED`, `similaritySignal=AGGREGATE_RATING`, neighbour/source/score null. The decision (`<5`) is a service-layer business rule. Cold-start applies to **both engines** — when the optimized engine sees a user with `<5` ratings (or no precomputed `SIMILAR_TO` edges from that user), the same Global Top Rated fallback runs.
 
-#### Item-based CF (Feature 12)
+#### 6.5.3 BASELINE — Item-based CF (Feature 12)
 
 - Anchor: the user's highly-rated movies (`rating ≥ 4.0`) — seeds via C1→`RATED`.
 - Similarity (two signals, combined):
@@ -373,13 +381,108 @@ If the authenticated user has `< 5` `RATED` relationships ⇒ return **Global To
 - Exclude movies already rated by the user; rank by combined score; return top `limit`.
 - XAI: `recType=ITEM_BASED`, `sourceMovie` = the seed movie driving the recommendation, `similaritySignal=TAG_GENOME_OVERLAP` (or shared-rater), `similarityScore`.
 
-#### NFR-1/NFR-2 budget (≤ 500 ms p95, no per-request precompute)
+#### 6.5.4 OPTIMIZED recommendation engine (GDS-precomputed similarity)
 
-- Single anchored seek (C1/C2) — no full scans.
-- Early `LIMIT`/aggregation: prune to top-K neighbours/candidates inside the traversal before scoring.
-- Degree caps on FoF to neutralise super-node users/movies at 1M scale.
-- XAI built from the **same** traversal result set — one round trip, no second query.
-- Strictly on-demand: no materialised similarity tables, no scheduled recompute (PRD §1.5).
+**Functional equivalence (binding).** The optimized engine returns the IDENTICAL §4.1 response envelope and §4.5 XAI payload as the baseline — same field names, same field types, same `recType` set (`USER_BASED` / `ITEM_BASED` / `GLOBAL_TOP_RATED`), same `supportingRatingThreshold`. The two engines differ ONLY in the source of `similarityScore`: baseline computes it from an on-demand multi-hop traversal; optimized reads it from the precomputed `SIMILAR_TO.score` (user-based) or `SIMILAR_TO_ITEM.score` (item-based) property written by GDS KNN at startup. Cold-start (§6.5.2) is reused unchanged.
+
+**GDS in-memory projection lifecycle.**
+
+| Aspect | Decision |
+|---|---|
+| Projection name | `recGraph` (single named projection, owned by the Graph Service) |
+| Source pattern | `(User)-[:RATED]->(Movie)` projected as **UNDIRECTED** with `rating` carried as the relationship weight property — supports both user-user and movie-movie similarity from one bipartite projection |
+| When built | **Once at backend startup**, after Neo4j is reachable, after ETL has populated the graph — wired into the existing Graph Service startup step (the same one that creates C5 and seeds `devuser`, §5.1). Rationale: backend-startup lifecycle (not ETL one-shot) so the projection rebuilds on every backend restart without re-running ETL; this matches the existing startup-tolerance pattern in `graph/apps.py` |
+| Idempotency | **Drop-if-exists then project** — `CALL gds.graph.exists('recGraph') YIELD exists … CALL gds.graph.drop('recGraph') … CALL gds.graph.project(…)`; safe to re-run on every backend restart |
+| Failure tolerance | If Neo4j is not yet reachable at startup, log a warning and continue (consistent with the existing startup-seed tolerance in `graph/apps.py`); the first request after Neo4j becomes ready will find the projection missing and a downstream writer must surface this as a transient `SERVER_ERROR` rather than crash — or the writer may schedule a lazy retry of projection build on first use. Choice left to the backend writer; either is acceptable provided the engine never crashes the process |
+| Pre-flight | Before `gds.graph.project` and the KNN write, call `gds.graph.project.estimate` / `gds.knn.write.estimate` and log memory required so operators can validate NFR-4 headroom |
+
+**Similarity precompute (KNN over the bipartite projection).**
+
+| Aspect | Decision |
+|---|---|
+| Algorithm — chosen | `gds.knn.write` with `similarityMetric: 'COSINE'` over the `rating` relationship weight. **Rationale:** Cosine respects rating magnitude (the recommendation signal), matches the baseline's primary Cosine signal so `similarityScore` is directly comparable across engines, and KNN's `topK` parameter natively produces the bounded top-K-per-node edges needed at request time. `gds.nodeSimilarity` (Jaccard) is the documented fallback if KNN does not converge — selectable via a startup config flag; either populates the same `SIMILAR_TO{score}` schema |
+| User-user write | `gds.knn.write` configured with `nodeLabels:['User']`, `relationshipTypes:['RATED']`, `topK=50`, `similarityCutoff=0.1`, `writeRelationshipType:'SIMILAR_TO'`, `writeProperty:'score'` ⇒ writes `(:User)-[:SIMILAR_TO {score:float}]->(:User)`, at most 50 outgoing per node, bounded |
+| Movie-movie write | Second `gds.knn.write` invocation with `nodeLabels:['Movie']`, `topK=50`, `writeRelationshipType:'SIMILAR_TO_ITEM'`, `writeProperty:'score'` ⇒ writes `(:Movie)-[:SIMILAR_TO_ITEM {score:float}]->(:Movie)` |
+| K (top-K per node) | `50` — sufficient breadth for downstream candidate generation while keeping write volume bounded (≈300k user-user edges and ≈200k movie-movie edges at MovieLens-1M scale) |
+| When written | Once per backend startup, immediately after the projection is built. Pre-existing `SIMILAR_TO` / `SIMILAR_TO_ITEM` edges are **deleted first** (`MATCH ()-[r:SIMILAR_TO]->() DELETE r` and `MATCH ()-[r:SIMILAR_TO_ITEM]->() DELETE r`, batched) so re-runs converge — same idempotency principle as ETL `MERGE` |
+| Schema relationship types | `SIMILAR_TO` (User→User, property `score:float` 0..1) and `SIMILAR_TO_ITEM` (Movie→Movie, property `score:float` 0..1) — added to the §2.3 schema for the optimized engine only |
+
+**OPTIMIZED request path.**
+
+| Endpoint | Cypher shape | Cost class |
+|---|---|---|
+| User-based | `MATCH (me:User {userId:$userId})-[s:SIMILAR_TO]->(n:User) WITH n, s.score AS sim ORDER BY sim DESC LIMIT $k MATCH (n)-[r:RATED]->(rec:Movie) WHERE r.rating >= $minRating AND NOT EXISTS { (me)-[:RATED]->(rec) } WITH rec, sum(sim * r.rating) AS score, sum(sim) AS norm, count(DISTINCT n) AS neighbourCount RETURN rec, score/norm AS rawScore, neighbourCount ORDER BY rawScore DESC LIMIT $limit` — single anchor seek + 1 hop over precomputed top-K edges + 1 hop to candidates; no multi-hop expansion | bounded, cheap |
+| Item-based | `MATCH (me:User {userId:$userId})-[r:RATED]->(seed:Movie) WHERE r.rating >= $minRating WITH me, seed ORDER BY r.rating DESC LIMIT $seedLimit MATCH (seed)-[s:SIMILAR_TO_ITEM]->(rec:Movie) WHERE NOT EXISTS { (me)-[:RATED]->(rec) } WITH rec, seed, s.score AS sim ORDER BY sim DESC WITH rec, collect({seedMovieId:seed.movieId, seedTitle:seed.title, sim:sim})[0] AS top, sum(sim) AS score RETURN rec, top.seedMovieId AS sourceMovieId, top.seedTitle AS sourceTitle, score ORDER BY score DESC LIMIT $limit` — anchor user's high-rated seeds → walk precomputed `SIMILAR_TO_ITEM` to candidates; no multi-hop expansion | bounded, cheap |
+
+**XAI payload (identical §4.5 contract).** `recType` ∈ {`USER_BASED`, `ITEM_BASED`, `GLOBAL_TOP_RATED`}, `similaritySignal` reports the precompute algorithm (e.g. `'GDS_KNN_COSINE'` or `'GDS_NODE_SIMILARITY_JACCARD'` when the fallback algorithm is used), `similarityScore` is the precomputed `SIMILAR_TO.score`/`SIMILAR_TO_ITEM.score` (already 0..1 from KNN), `neighbourCount` is the count of distinct precomputed neighbours endorsing the movie (USER_BASED) or null (ITEM_BASED), `sourceMovie` is the top contributing seed (ITEM_BASED) or null. Assembled from the same traversal result — no second round trip.
+
+**Memory implication (downstream flag — see §10).** The `recGraph` projection plus the precomputed `SIMILAR_TO` + `SIMILAR_TO_ITEM` edges consume additional Neo4j memory beyond the NFR-4 baseline (heap 2G, pagecache 2G, container ≥5G) and the recently added `NEO4J_dbms_memory_transaction_total_max=2G` transaction bump. The backend/database writers must call `gds.*.estimate` at startup, log the estimate, and surface a clear warning if it exceeds available heap; this design does NOT pin a fixed higher number — the empirical headroom is a Compose tuning detail confirmed at provisioning.
+
+#### 6.5.5 Engine toggle (benchmarkable selector)
+
+Both `GET /api/v1/recommendations/user-based` and `GET /api/v1/recommendations/item-based` accept a query param:
+
+| Param | Type | Allowed values | Default | Effect |
+|---|---|---|---|---|
+| `engine` | string | `baseline` \| `optimized` | `optimized` | Selects the engine; identical response envelope + XAI payload either way |
+
+**Default rationale.** Default `optimized` so production-shaped traffic gets the NFR-1-compliant fast path; `baseline` remains explicitly callable for the thesis performance comparison. Invalid values ⇒ `400 VALIDATION_ERROR` (field `engine`). The default may be flipped to `baseline` via env without code change at the writer's discretion if the precompute layer is not yet operational on a given environment.
+
+**Service-layer routing.** The recommendation service receives the validated `engine` value, routes to the corresponding query function in the Graph Service (`user_based_cf_baseline` / `user_based_cf_optimized`, `item_based_cf_baseline` / `item_based_cf_optimized`), and emits the identical response. Cold-start (§6.5.2) is evaluated **before** engine routing and short-circuits to Global Top Rated regardless of `engine`.
+
+#### 6.5.6 Evaluation predictors (eval-only — `POST /api/v1/eval/predict-rating/`)
+
+The existing eval endpoint already exposes a user-based predictor (`method='USER_CF'`, returns `userId, movieId, predictedRating, method, neighboursUsed`). A second predictor is added for item-based prediction; both are exposed through the **same** endpoint via an optional `method` body field — single endpoint, two predictors, identical response contract (cleanest for the evaluator).
+
+| Predictor | `method` value | Signal | Optimized-engine reuse |
+|---|---|---|---|
+| User-based (existing) | `USER_CF` | User-user neighbour similarity over the training-set profile | When `optimized` flag is set, reads precomputed `SIMILAR_TO` edges |
+| Item-based (new) | `ITEM_CF` | Item-item similarity from the user's TRAINING-set high-rated items to the target movie — shared-rater overlap and/or genome-tag overlap (consistent with §6.5.3 item-based CF signals) | When `optimized` flag is set, reads precomputed `SIMILAR_TO_ITEM` edges |
+
+**Endpoint shape (extension of the existing endpoint).** `POST /api/v1/eval/predict-rating/` body:
+
+| Field | Type | Required | Default | Notes |
+|---|---|---|---|---|
+| `userId` | int | yes | — | Target user |
+| `movieId` | int | yes | — | Target movie |
+| `excludeMovieIds` | int[] | no | `[]` | Held-out movies excluded from the user's profile — guarantees leak-free prediction |
+| `method` | string | no | `'USER_CF'` | `'USER_CF'` \| `'ITEM_CF'`; routes to user-based or item-based predictor |
+| `engine` | string | no | `'optimized'` | `'baseline'` \| `'optimized'`; under `optimized`, item-based predictor reuses the precomputed `SIMILAR_TO_ITEM` edges for fast prediction |
+
+**Item-based predictor algorithm (leak-free).**
+
+- Anchor: `(me:User {userId:$userId})` — O(1) via C1.
+- Profile (training set): movies the user rated highly (`rating ≥ $minRating`, default 4.0) **excluding** any movie in `$excludeMovieIds` — this is the leak-free guarantee; the held-out set never participates in the prediction.
+- Target: `(target:Movie {movieId:$movieId})` — O(1) via C2.
+- Score: weighted average of the user's profile ratings, weighted by item-item similarity from each profile movie to the target — `predictedRating = Σ(rating(seed) × sim(seed, target)) / Σ(sim(seed, target))`.
+  - `baseline` engine: similarity computed on-demand from shared-rater overlap + tag-genome overlap (same signals as §6.5.3), `similaritySignal` reported as `SHARED_RATER` or `TAG_GENOME_OVERLAP`.
+  - `optimized` engine: similarity = `SIMILAR_TO_ITEM.score` between each profile movie and the target movie.
+- Output is on the **rating scale 0.5–5.0**, NOT normalised to 0..1. Clamp to `[0.5, 5.0]`.
+
+**Fallback tiers (deterministic, no leak).**
+
+| Tier | When | predictedRating | `method` returned |
+|---|---|---|---|
+| Primary | At least one profile movie has nonzero similarity to the target | weighted average above | `ITEM_CF` |
+| Movie mean | Profile empty after `$excludeMovieIds` exclusion, OR no nonzero similarity, BUT target movie has ≥ `$minRatingCount` ratings in graph | mean `rating` over `(:User)-[:RATED]->(target)` | `MOVIE_MEAN` |
+| Global mean | Target movie below `$minRatingCount` ratings | global mean over all `RATED.rating` | `GLOBAL_MEAN` |
+
+The same fallback tier set extends the existing user-based predictor's tier set (the existing `USER_CF` predictor already documents an analogous user-mean / global-mean fallback chain; item-based substitutes movie-mean for the middle tier).
+
+**Response schema (identical for both methods).**
+
+```
+{ "data": { "userId": int, "movieId": int, "predictedRating": float, "method": "USER_CF" | "ITEM_CF" | "MOVIE_MEAN" | "GLOBAL_MEAN", "neighboursUsed": int } }
+```
+
+`neighboursUsed` = count of distinct profile-movie / target-movie similarity contributions used (0 when a fallback tier fired). The `method` returned is the actual predictor that produced the value (which may be a fallback tier different from the requested `method`); the requested `method` is a routing input, the returned `method` is a behavioural outcome — identical convention to the existing endpoint.
+
+#### 6.5.7 NFR-1 budget — how the optimized engine meets ≤ 500 ms p95
+
+- Single anchored seek (C1/C2) — no full scans (applies to both engines).
+- **Optimized engine — primary NFR-1 path:** request-time work is a single anchor seek + one walk over precomputed top-K `SIMILAR_TO` / `SIMILAR_TO_ITEM` edges + one walk to candidates with `NOT EXISTS` seen-edge filter; no multi-hop expansion, no per-request similarity computation, no GDS call at request time. All similarity is paid once at backend startup.
+- **Baseline engine — explicitly NOT held to NFR-1 at NFR-3 scale:** kept as the thesis comparison; bounded (top-K peer LIMIT before second-hop expansion, degree caps on FoF, early `LIMIT`/aggregation) so it terminates in finite time, but its multi-hop cost at 1M ratings is the unoptimised baseline by design.
+- XAI built from the **same** traversal result set — one round trip, no second query — for both engines.
 
 ### 6.6 Backend implementation layers (build order — see §9)
 
@@ -490,8 +593,8 @@ Layout: tab bar (User-based | Item-based) → `RecList` of `RecMovieCard`, each 
 | Error contract consistency | One envelope (§4.1) + closed taxonomy (§4.4); single DRF exception handler; Axios normaliser; no driver text leaks | Backend exception handler + Axios interceptor |
 | Configuration/secrets | All config via env: `NEO4J_URI/USER/PASSWORD`, `DJANGO_SECRET_KEY`, JWT lifetimes, `VITE_API_BASE_URL`; no secrets in source. Production secrets hardening out of scope (PRD §1.5) | Docker Compose env |
 | Service wiring & dependency order | Compose: `backend depends_on neo4j` (healthcheck on Bolt — backend must wait for Neo4j Bolt-ready; no SQL DB to wait on), `frontend depends_on backend`; ETL runner executed once after `neo4j` healthy, before backend serves traffic; `devuser` seed runs at backend startup once Neo4j is reachable | docker-compose.yml |
-| NFR-1 (rec p95 ≤500 ms incl. XAI) | Anchored seek, top-K pruning, single-round-trip XAI | Service + Graph Service (§6.5) |
-| NFR-2 (traversal ≤500 ms, no precompute) | C1–C4 indexes, early LIMIT, degree caps, on-demand only | Graph schema + Graph Service (§2.4, §6.5) |
+| NFR-1 (rec p95 ≤500 ms incl. XAI) | OPTIMIZED engine (§6.5.4) — anchor seek + walk over precomputed top-K `SIMILAR_TO` / `SIMILAR_TO_ITEM` edges, single-round-trip XAI. BASELINE retained for thesis comparison, not held to budget | Service + Graph Service (§6.5) |
+| NFR-2 (Dual-mode: baseline + optimized) | BASELINE — on-demand bounded multi-hop CF, no precompute (§6.5.1–§6.5.3). OPTIMIZED — GDS in-memory projection + KNN-precomputed `SIMILAR_TO`/`SIMILAR_TO_ITEM` edges built once at backend startup, reused per request (§6.5.4). Engine selected per request via `?engine=baseline\|optimized` (§6.5.5, default `optimized`). C1–C5 indexes back both | Graph schema + Graph Service (§2.4, §6.5) |
 | NFR-3 (MovieLens-1M) | Batched ETL, perf reasoning fixed at 1M ratings | ETL + algorithms (§3, §6.5) |
 | NFR-4 (Neo4j memory) | heap init/max ≈2G, pagecache ≈2G, container limit ≈5G | docker-compose.yml `neo4j` |
 | NFR-5 (GDS enabled) | `NEO4J_PLUGINS=["graph-data-science"]`, GDS procs allow-listed at startup | docker-compose.yml `neo4j` |
@@ -541,5 +644,10 @@ Build order follows the dependency graph: graph schema/ETL → algorithms → ba
 4. **Token storage (§5.1):** PRD mandates client-side logout but not storage medium. Assumption: memory + `localStorage` mirror so SPA survives reload; PRD §1.5 excludes production security hardening, so XSS mitigation beyond React defaults is out of scope.
 5. **Title-search index (§2.4):** Added a `Movie.title` index beyond the four mandated unique constraints. This is not a new feature/tech — it is index design supporting Feature 5 within NFR-2; flagged as the only schema element not explicitly enumerated in PRD §1.4 (PRD §1.4 says lookups must exploit index-free adjacency; this satisfies that intent for title search).
 6. **Data-model audit fields:** The data-model methodology's relational `createdAt/By`/soft-delete fields are deliberately omitted for ingested dataset nodes (immutable reference data, no re-ETL per PRD §1.5) and `RATED` uses hard delete (Feature 9 requires deleted ratings to stop influencing recs). Documented as an intentional, justified deviation.
+7. **Dual-mode recommendation execution — NFR-2 amendment (developer-approved 2026-05-19) (§4.6, §6.5, §8):** PRD NFR-2 was amended on 2026-05-19 from "strictly on-demand, no per-request precompute, no materialised similarity" to "dual-mode recommendation execution (baseline vs optimized)" — explicitly permitting a precomputed-similarity path. NFR-1's ≤500 ms p95 budget is preserved. The HLD now defines two engines (§6.5.1–§6.5.3 BASELINE retained for thesis comparison; §6.5.4 OPTIMIZED) returning the identical §4.1 envelope + §4.5 XAI payload, selected per request by `?engine=baseline|optimized` (§6.5.5, default `optimized`). The OPTIMIZED engine is the path responsible for meeting NFR-1.
+8. **GDS named-projection lifecycle (§6.5.4):** Projection name `recGraph`, source `(User)-[:RATED]->(Movie)` as UNDIRECTED with `rating` weight, built **once at backend startup** (not at ETL one-shot) after Neo4j is reachable so the projection rebuilds on backend restart without re-ETL. Idempotency = `drop-if-exists` then project. Neo4j-not-reachable at startup is tolerated via a logged warning consistent with the existing `graph/apps.py` startup-seed tolerance — the process does NOT crash. Similarity algorithm: `gds.knn.write` with `similarityMetric: 'COSINE'`, `topK=50`, producing `SIMILAR_TO` (User→User) and `SIMILAR_TO_ITEM` (Movie→Movie) edges each carrying a `score:float` property; `gds.nodeSimilarity` (Jaccard) is the documented fallback selectable via startup config. Pre-existing `SIMILAR_TO` / `SIMILAR_TO_ITEM` edges are deleted before re-writing so re-runs converge.
+9. **Engine toggle default (§6.5.5):** Default `engine=optimized` chosen so production-shaped traffic gets the NFR-1-compliant fast path while the baseline remains explicitly callable (`?engine=baseline`) for thesis comparison. Invalid values ⇒ `400 VALIDATION_ERROR` (field `engine`). The default may be flipped to `baseline` via env without code change on environments where the precompute layer is not yet operational; this is an environment policy, not a contract change.
+10. **Evaluation predictors — single endpoint, two predictors (§6.5.6):** `POST /api/v1/eval/predict-rating/` is extended (not duplicated) with an optional `method` body field (`'USER_CF'` default for backward compatibility, `'ITEM_CF'` new) routing to user-based vs item-based predictor; the response schema is identical (`userId, movieId, predictedRating, method, neighboursUsed`); the rating output is on the 0.5–5.0 scale (NOT normalised) with deterministic fallback tiers `ITEM_CF → MOVIE_MEAN → GLOBAL_MEAN` (mirroring the existing user-based predictor's tier chain). `excludeMovieIds` excludes the held-out set from the user's profile, guaranteeing leak-free prediction. Under `engine=optimized`, the item-based predictor reuses the precomputed `SIMILAR_TO_ITEM` edges for fast prediction. **Rationale for single-endpoint choice:** cleanest for the evaluator — one URL, one auth scope, one rate-limit budget, identical response contract.
+11. **Memory headroom for the OPTIMIZED engine (§4.6, §6.5.4):** the `recGraph` projection plus precomputed `SIMILAR_TO` + `SIMILAR_TO_ITEM` edges consume Neo4j memory beyond the NFR-4 baseline (heap 2G, pagecache 2G, container ≥5G) and the recently added `NEO4J_dbms_memory_transaction_total_max=2G`. The backend/database writers MUST call `gds.graph.project.estimate` and `gds.knn.write.estimate` at startup, log the estimate, and surface a clear warning if it exceeds available heap. No fixed higher number is pinned here — empirical headroom is a Compose tuning detail confirmed at provisioning. This is an explicit implementation flag for downstream writers.
 
 No PRD feature is unaddressed; no out-of-scope (§1.5) item is designed; tech stack is confined to §1.6.
