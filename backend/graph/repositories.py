@@ -37,6 +37,7 @@ Public API surface (consumed exclusively by the Service layer):
 from __future__ import annotations
 
 import logging
+import threading
 import time
 from typing import Any
 
@@ -52,12 +53,23 @@ from graph.errors import (
 from graph.queries import (
     QUERY_GLOBAL_TOP_RATED,
     QUERY_ITEM_BASED_CF,
+    QUERY_ITEM_BASED_CF_OPTIMIZED,
     QUERY_PREDICT_RATING,
+    QUERY_PREDICT_RATING_ITEMBASED,
+    QUERY_PRECOMPUTE_SIMILARITY,
     QUERY_RATED_COUNT_PROBE,
     QUERY_USER_BASED_CF,
+    QUERY_USER_BASED_CF_OPTIMIZED,
 )
 
 logger = logging.getLogger(__name__)
+
+# Process-level lock that prevents concurrent rebuild of precomputed similarity
+# edges (HLD §10.11 lazy-retry path).  A single threading.Lock is sufficient
+# because the Django dev server is single-process and gunicorn workers are
+# separate processes (each holds their own lock — no cross-process coordination
+# is attempted; that is an accepted trade-off per HLD §10.11).
+_precompute_rebuild_lock = threading.Lock()
 
 
 # ---------------------------------------------------------------------------
@@ -863,3 +875,307 @@ class RecommendationRepository:
             elapsed_ms,
         )
         return row
+
+    # ------------------------------------------------------------------
+    # Optimized CF methods (HLD §6.5.4 — GDS precomputed similarity)
+    # ------------------------------------------------------------------
+
+    def user_based_cf_optimized(
+        self,
+        user_id: int,
+        min_rating: float,
+        limit: int,
+    ) -> list[dict[str, Any]]:
+        """
+        Optimized user-based CF using precomputed (:User)-[:SIMILAR_TO] edges.
+
+        Executes user_based_cf_optimized.cypher — a single bounded traversal over
+        GDS-precomputed similarity edges written at startup by ensure_precomputed_similarity.
+
+        Returns list of dicts with the SAME keys as user_based_cf:
+          movieId, title, year, similarityScore, neighbourCount,
+          recType, similaritySignal, supportingRatingThreshold, sourceMovie
+
+        The envelope is wire-level identical to user_based_cf; the only visible
+        difference is similaritySignal = 'GDS_NODE_SIMILARITY' instead of 'JACCARD'.
+
+        Timing log type='user_based_optimized'.
+        """
+        _cypher = QUERY_USER_BASED_CF_OPTIMIZED
+        _params = {
+            "userId": user_id,
+            "minRating": min_rating,
+            "limit": limit,
+        }
+
+        def _work(tx):
+            result = tx.run(_cypher, **_params)
+            return [record.data() for record in result]
+
+        _t0 = time.perf_counter()
+        rows = _safe_read(_work)
+        elapsed_ms = (time.perf_counter() - _t0) * 1000
+        logger.info(
+            "recommendation query timing: type=user_based_optimized userId=%s rows=%d elapsed_ms=%.1f",
+            user_id,
+            len(rows),
+            elapsed_ms,
+        )
+        return rows
+
+    def item_based_cf_optimized(
+        self,
+        user_id: int,
+        min_rating: float,
+        max_seeds: int,
+        limit: int,
+    ) -> list[dict[str, Any]]:
+        """
+        Optimized item-based CF using precomputed (:Movie)-[:SIMILAR_TO_ITEM] edges.
+
+        Executes item_based_cf_optimized.cypher — a single bounded traversal over
+        GDS-precomputed item-item similarity edges written at startup.
+
+        Returns list of dicts with the SAME keys as item_based_cf:
+          movieId, title, year, similarityScore, recType, similaritySignal,
+          sourceMovie (dict {movieId, title}), neighbourCount, supportingRatingThreshold
+
+        The envelope is wire-level identical to item_based_cf; the only visible
+        difference is similaritySignal = 'GDS_NODE_SIMILARITY_ITEM'.
+
+        Timing log type='item_based_optimized'.
+        """
+        _cypher = QUERY_ITEM_BASED_CF_OPTIMIZED
+        _params = {
+            "userId": user_id,
+            "minRating": min_rating,
+            "maxSeeds": max_seeds,
+            "limit": limit,
+        }
+
+        def _work(tx):
+            result = tx.run(_cypher, **_params)
+            return [record.data() for record in result]
+
+        _t0 = time.perf_counter()
+        rows = _safe_read(_work)
+        elapsed_ms = (time.perf_counter() - _t0) * 1000
+        logger.info(
+            "recommendation query timing: type=item_based_optimized userId=%s rows=%d elapsed_ms=%.1f",
+            user_id,
+            len(rows),
+            elapsed_ms,
+        )
+        return rows
+
+    def predict_rating_item_based(
+        self,
+        user_id: int,
+        movie_id: int,
+        min_rating: float,
+        max_seeds: int,
+        top_k: int,
+        exclude_movie_ids: list[int],
+    ) -> dict[str, Any]:
+        """
+        Predict rating using item-based CF (HLD §6.5.6).
+
+        Executes predict_rating_itembased.cypher — item-item combined similarity
+        (shared-rater Jaccard + tag-genome cosine, wA=0.6, wB=0.4) with the same
+        three-tier fallback as predict_rating: ITEM_CF → MOVIE_MEAN → GLOBAL_MEAN.
+
+        Returns a dict with IDENTICAL keys to predict_rating:
+          userId          : int
+          movieId         : int
+          predictedRating : float | None  — rating-scale (0.5–5.0)
+          method          : str  — 'ITEM_CF' | 'MOVIE_MEAN' | 'GLOBAL_MEAN' | 'NO_RESULT'
+          neighboursUsed  : int  — seeds with nonzero similarity (0 for fallback paths)
+
+        Timing log type='predict_rating_item_based'.
+        """
+        _cypher = QUERY_PREDICT_RATING_ITEMBASED
+        _params = {
+            "userId": user_id,
+            "movieId": movie_id,
+            "minRating": min_rating,
+            "maxSeeds": max_seeds,
+            "topK": top_k,
+            "excludeMovieIds": exclude_movie_ids,
+        }
+
+        def _work(tx) -> dict[str, Any]:
+            result = tx.run(_cypher, **_params)
+            record = result.single()
+            if record is None:
+                return {
+                    "userId": user_id,
+                    "movieId": movie_id,
+                    "predictedRating": None,
+                    "method": "NO_RESULT",
+                    "neighboursUsed": 0,
+                }
+            return record.data()
+
+        _t0 = time.perf_counter()
+        row = _safe_read(_work)
+        elapsed_ms = (time.perf_counter() - _t0) * 1000
+        logger.info(
+            "recommendation query timing: type=predict_rating_item_based userId=%s elapsed_ms=%.1f",
+            user_id,
+            elapsed_ms,
+        )
+        return row
+
+    def ensure_precomputed_similarity(self, top_k: int = 50) -> dict[str, Any]:
+        """
+        Execute the GDS precompute pipeline: build recGraph projection and write
+        SIMILAR_TO + SIMILAR_TO_ITEM edges (HLD §6.5.4, §10.11).
+
+        Each of the 9 Cypher statements in precompute_similarity.cypher is executed
+        in a separate write transaction, in sequence. The Neo4j driver does not
+        accept multiple semicolon-delimited statements in one session.execute_write
+        call, so we split on the boundary provided by _split_statements() and issue
+        each statement individually. This preserves idempotency: if a later statement
+        fails, the earlier statements have already committed their side effects, and a
+        subsequent call will start from an idempotent state (projection dropped, edges
+        deleted, fresh write attempted).
+
+        The final statement (statement 9) returns the provenance summary row:
+          similarToEdgeCount, similarToItemEdgeCount, algorithmUsed, similarityMetric,
+          topKPerNode, projectionPattern, step.
+
+        Returns that summary dict (or a partial dict if the final statement produced
+        no result row, which should not occur in normal operation).
+
+        Idempotent and tolerant of empty graph (the Cypher already is).
+
+        Raises
+        ------
+        GraphUnavailableError  if Neo4j is unreachable.
+        GraphQueryError        for any Cypher failure.
+        """
+        statements = QUERY_PRECOMPUTE_SIMILARITY
+        summary: dict[str, Any] = {}
+        _top_k = top_k
+
+        for idx, stmt in enumerate(statements):
+            _stmt = stmt
+            _stmt_idx = idx
+
+            def _write_work(tx, s=_stmt, i=_stmt_idx):
+                result = tx.run(s, topK=_top_k)
+                records = list(result)
+                if records:
+                    return records[-1].data()
+                return {}
+
+            try:
+                result_row = _safe_write(_write_work)
+                step_name = result_row.get("step", f"stmt_{_stmt_idx + 1}")
+                logger.info(
+                    "graph.precompute: statement %d/%d complete — step=%s row=%s",
+                    idx + 1,
+                    len(statements),
+                    step_name,
+                    result_row,
+                )
+                # Capture the last non-empty result as the running summary
+                if result_row:
+                    summary = result_row
+            except GraphError as exc:
+                logger.warning(
+                    "graph.precompute: statement %d/%d failed — step will be incomplete. "
+                    "Error: %s",
+                    idx + 1,
+                    len(statements),
+                    exc,
+                )
+                raise
+
+        logger.info(
+            "graph.precompute: COMPLETE — similarToEdges=%s similarToItemEdges=%s "
+            "algorithm=%s topK=%s",
+            summary.get("similarToEdgeCount"),
+            summary.get("similarToItemEdgeCount"),
+            summary.get("algorithmUsed"),
+            summary.get("topKPerNode"),
+        )
+        return summary
+
+    def ensure_precomputed_or_build(self, top_k: int = 50) -> bool:
+        """
+        Lazy-build helper (HLD §10.11 path b).
+
+        Checks whether SIMILAR_TO and SIMILAR_TO_ITEM edges already exist.
+        If either edge set is missing/empty AND no rebuild is currently in
+        progress, acquires the process-level lock and calls
+        ensure_precomputed_similarity (synchronously).
+
+        The first optimized request after a cold start will block here until
+        the build completes.  Subsequent requests will see the edges already
+        present and return immediately.
+
+        Returns True if SIMILAR_TO edges exist after this call, False if they
+        still don't exist (e.g. build failed — the service layer should fall
+        back gracefully).
+        """
+        _check_cypher = (
+            "MATCH ()-[r:SIMILAR_TO]->() RETURN count(r) > 0 AS hasEdges LIMIT 1"
+        )
+        _check_item_cypher = (
+            "MATCH ()-[r:SIMILAR_TO_ITEM]->() RETURN count(r) > 0 AS hasEdges LIMIT 1"
+        )
+
+        def _check_work(tx, cypher):
+            result = tx.run(cypher)
+            record = result.single()
+            return record["hasEdges"] if record else False
+
+        try:
+            has_similar_to = _safe_read(lambda tx: _check_work(tx, _check_cypher))
+            has_similar_to_item = _safe_read(lambda tx: _check_work(tx, _check_item_cypher))
+        except GraphError as exc:
+            logger.warning(
+                "graph.precompute: edge-presence check failed — skipping lazy build. "
+                "Error: %s",
+                exc,
+            )
+            return False
+
+        if has_similar_to and has_similar_to_item:
+            return True
+
+        # Edges missing — attempt a rebuild under the process-level lock.
+        acquired = _precompute_rebuild_lock.acquire(blocking=False)
+        if not acquired:
+            # Another thread is already rebuilding — wait for it to finish.
+            logger.info(
+                "graph.precompute: rebuild already in progress — waiting for lock."
+            )
+            with _precompute_rebuild_lock:
+                pass  # Wait until the rebuilding thread releases the lock.
+            # Re-check after waiting.
+            try:
+                return _safe_read(lambda tx: _check_work(tx, _check_cypher))
+            except GraphError:
+                return False
+
+        try:
+            logger.info(
+                "graph.precompute: SIMILAR_TO edges missing (has_similar_to=%s, "
+                "has_similar_to_item=%s) — triggering lazy rebuild (topK=%d).",
+                has_similar_to,
+                has_similar_to_item,
+                top_k,
+            )
+            self.ensure_precomputed_similarity(top_k=top_k)
+            return True
+        except GraphError as exc:
+            logger.warning(
+                "graph.precompute: lazy rebuild failed — optimized engine may return "
+                "empty results. Error: %s",
+                exc,
+            )
+            return False
+        finally:
+            _precompute_rebuild_lock.release()

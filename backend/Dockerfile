@@ -28,9 +28,17 @@ EXPOSE 8000
 # No relational database — migrate is removed (HLD §6.1, §8, §10).
 # seed_dev_user writes the devuser account into Neo4j idempotently on every
 # startup (safe to re-run; no-op if the user already exists).
+# precompute_similarity builds the GDS 'recGraph' projection and writes
+# SIMILAR_TO / SIMILAR_TO_ITEM edges ONCE, before gunicorn forks workers,
+# eliminating the 8-way race that occurred when GraphConfig.ready() ran
+# the same step in every worker (HLD §6.5.4).  The command is tolerant —
+# Neo4j errors are caught and logged; the lazy-rebuild safety net in
+# RecommendationRepository handles any missed precompute on first request
+# (HLD §10.11).
 CMD ["sh", "-c", \
      "python manage.py seed_dev_user && \
+      python manage.py precompute_similarity && \
       gunicorn config.wsgi:application \
         --bind 0.0.0.0:8000 \
-        --workers 2 \
+        --workers 8 \
         --timeout 120"]

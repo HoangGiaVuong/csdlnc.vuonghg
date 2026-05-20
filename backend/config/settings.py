@@ -156,6 +156,22 @@ NEO4J_PASSWORD: str = os.environ.get("NEO4J_PASSWORD", "")
 
 
 # ---------------------------------------------------------------------------
+# Recommendation engine default (HLD §6.5.5, §10.9)
+#
+# Controls which CF engine is used when the ?engine= query param is absent.
+# 'optimized' — GDS precomputed SIMILAR_TO / SIMILAR_TO_ITEM edges (default;
+#               NFR-1 ≤500ms p95 responsible path; requires GDS plugin).
+# 'baseline'  — on-demand Jaccard multi-hop CF (no GDS dependency).
+#
+# Override via environment variable, e.g.:
+#   DEFAULT_RECOMMENDATION_ENGINE=baseline
+# ---------------------------------------------------------------------------
+DEFAULT_RECOMMENDATION_ENGINE: str = os.environ.get(
+    "DEFAULT_RECOMMENDATION_ENGINE", "optimized"
+)
+
+
+# ---------------------------------------------------------------------------
 # Django REST Framework
 # ---------------------------------------------------------------------------
 REST_FRAMEWORK: dict = {

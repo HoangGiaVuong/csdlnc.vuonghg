@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import re
 
+from django.conf import settings
 from rest_framework import serializers
 
 # HLD §5.1 username charset pattern — mirrors service-layer rule
@@ -160,13 +161,42 @@ class RatingUpdateSerializer(serializers.Serializer):
 # Recommendation serializers
 # ---------------------------------------------------------------------------
 
+_VALID_ENGINES = ("baseline", "optimized")
+_VALID_METHODS = ("USER_CF", "ITEM_CF")
+
+
 class RecQuerySerializer(serializers.Serializer):
     """
     Validates query params for GET /api/v1/recommendations/user-based
     and GET /api/v1/recommendations/item-based.
+
+    Optional engine param (HLD §6.5.5):
+      'baseline'  — on-demand Jaccard / shared-rater CF (original queries)
+      'optimized' — GDS precomputed SIMILAR_TO / SIMILAR_TO_ITEM edges
+      default     — settings.DEFAULT_RECOMMENDATION_ENGINE (env-overridable per §10.9)
+
+    Invalid engine value → 400 VALIDATION_ERROR (field 'engine').
     """
 
     limit = serializers.IntegerField(min_value=1, max_value=100, default=20)
+    engine = serializers.CharField(required=False, allow_blank=False)
+
+    def validate_engine(self, value: str) -> str:
+        if value not in _VALID_ENGINES:
+            raise serializers.ValidationError(
+                f"engine must be one of {_VALID_ENGINES}. Received: '{value}'."
+            )
+        return value
+
+    def get_engine(self) -> str:
+        """
+        Return the validated engine value, falling back to settings default.
+        Must be called after is_valid().
+        """
+        return self.validated_data.get(
+            "engine",
+            getattr(settings, "DEFAULT_RECOMMENDATION_ENGINE", "optimized"),
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -255,6 +285,10 @@ class EvalPredictRatingSerializer(serializers.Serializer):
     userId and movieId must be positive integers.
     excludeMovieIds is a list of positive integers representing the held-out
     test set for leak-free evaluation; defaults to [] when omitted.
+    method selects the prediction algorithm (HLD §6.5.6):
+      'USER_CF'  — user-based Jaccard CF → MOVIE_MEAN → GLOBAL_MEAN (default)
+      'ITEM_CF'  — item-based combined similarity CF → MOVIE_MEAN → GLOBAL_MEAN
+    Invalid method value → 400 VALIDATION_ERROR (field 'method').
     """
 
     userId = serializers.IntegerField(min_value=1)
@@ -264,6 +298,14 @@ class EvalPredictRatingSerializer(serializers.Serializer):
         required=False,
         default=list,
     )
+    method = serializers.CharField(required=False, default="USER_CF")
+
+    def validate_method(self, value: str) -> str:
+        if value not in _VALID_METHODS:
+            raise serializers.ValidationError(
+                f"method must be one of {_VALID_METHODS}. Received: '{value}'."
+            )
+        return value
 
 
 class EvalPredictRatingResponseSerializer(serializers.Serializer):

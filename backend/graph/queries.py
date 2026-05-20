@@ -79,3 +79,16 @@ QUERY_ITEM_BASED_CF: str = _load("item_based_cf.cypher")
 
 # ─── Rating prediction (offline evaluation / MAE-RMSE) ───────────────────────
 QUERY_PREDICT_RATING: str = _load("predict_rating.cypher")
+
+# ─── Optimized CF queries (GDS precomputed similarity, HLD §6.5.4) ───────────
+QUERY_USER_BASED_CF_OPTIMIZED: str = _load("user_based_cf_optimized.cypher")
+QUERY_ITEM_BASED_CF_OPTIMIZED: str = _load("item_based_cf_optimized.cypher")
+
+# ─── Item-based rating prediction (HLD §6.5.6) ───────────────────────────────
+QUERY_PREDICT_RATING_ITEMBASED: str = _load("predict_rating_itembased.cypher")
+
+# ─── GDS precompute similarity (HLD §6.5.4, startup step) ────────────────────
+# This file contains 9 semicolon-delimited statements executed sequentially.
+QUERY_PRECOMPUTE_SIMILARITY: list[str] = _split_statements(
+    _load("precompute_similarity.cypher")
+)

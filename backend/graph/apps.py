@@ -4,7 +4,7 @@ Django AppConfig for the graph package.
 Wires the driver shutdown hook to the process-exit signal so the neo4j
 driver is cleanly closed when the Django server stops (HLD §6.4).
 
-Also performs the idempotent backend startup step (HLD §5.1, §6.1):
+Also performs idempotent backend startup steps (HLD §5.1, §6.1):
   (a) Ensures the C5 UNIQUE constraint on User.username is present so that
       any subsequent MERGE (u:User {username:$username}) is race-safe.
   (b) Ensures the devuser User node exists via get-or-create-by-username —
@@ -12,6 +12,14 @@ Also performs the idempotent backend startup step (HLD §5.1, §6.1):
   (c) DEV/DEMO (NFR-6): assigns username = 'giavuong<i>' to dataset User
       nodes with userId 1..24 if they exist and have no username yet.
       Idempotent; never overwrites an existing username.
+
+NOTE: GDS precompute (formerly step d) has been moved to the
+``precompute_similarity`` management command which runs ONCE in a single
+process before gunicorn forks workers (HLD §6.5.4).  Running it in ready()
+caused an 8-way race with --workers 8 (concurrent DROP/CREATE on 'recGraph').
+The lazy-rebuild path in RecommendationRepository.ensure_precomputed_or_build()
+remains as a safety net for the first optimized recommendation request
+if the startup command was somehow skipped (HLD §10.11).
 
 All steps tolerate Neo4j unavailability at startup: errors are caught and
 logged as WARNING so gunicorn is not blocked.  On the next restart the steps
@@ -41,7 +49,7 @@ class GraphConfig(AppConfig):
 
         atexit.register(close_driver)
 
-        # Backend startup step (HLD §5.1):
+        # Backend startup steps (HLD §5.1):
         # (a) Ensure C5 UNIQUE constraint on User.username exists.
         # (b) Ensure devuser node exists (credential-free get-or-create).
         # (c) Ensure giavuong1..24 dataset usernames are set (DEV/DEMO, NFR-6).
